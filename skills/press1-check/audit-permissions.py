@@ -452,11 +452,18 @@ def main():
                 "low_suggestions": [r for r, _ in low_suggestions],
                 "summary": findings_summary,
             })
-            write_state({
-                "last_run_ts": now_iso,
-                "last_run_mode": "auto-stop-hook",
-                "last_run_findings": findings_summary,
-            })
+        # Always advance state on an auto-stop-hook run — even with no LOW
+        # additions (MEDIUM/HIGH-only, or zero findings). If state only advanced
+        # on LOW findings, last_run_ts froze at the last LOW-finding day, the
+        # cooldown calc used a stale timestamp, and every later Stop event
+        # re-audited the same growing window. Pending-file write stays
+        # conditional on LOW so there's no surface noise when nothing's
+        # allowlistable.
+        write_state({
+            "last_run_ts": now_iso,
+            "last_run_mode": "auto-stop-hook",
+            "last_run_findings": findings_summary,
+        })
         return
 
     if not all_needs:
