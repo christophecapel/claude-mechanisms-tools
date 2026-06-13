@@ -4,6 +4,18 @@ All notable changes to `claude-mechanisms-tools` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.1.0] — 2026-06-13 — Permission friction: press1-prevent-gate
+
+The prevention companion to `/press1-check` (audit → prevent). 9 distinct tools, 254 tests.
+
+### Added
+
+- **`hooks/press1-prevent-gate.py`** — PreToolUse hook on `Bash`. Emits `permissionDecision: "allow"` when, after stripping a leading env-var-assignment prefix (`WT=...; git -C "$WT" ...`) and splitting on `;`/`&&`/`|`, **every** stage already matches a `Bash(...)` rule in the user's settings allowlist. Closes the gap where Claude Code's deterministic prefix matcher prompts on a command it would otherwise allow but for the leading assignment masking it.
+  - **No new trust** — re-applies only existing allow rules. Claude Code precedence is `deny > ask > defer > allow`, so it can never bypass a deny rule or a deny-class gate (e.g. branch protection). Silent abstain on any uncertainty (`$(`/backtick, pipe-to-non-allowlisted, file redirection, `||`/background `&`, unresolved command verb, parse failure).
+  - Implements mechanisms [#17](https://github.com/christophecapel/claude-mechanisms/blob/main/mechanisms/17-structural-checks-use-hooks.md) (structural checks use hooks) and [#21](https://github.com/christophecapel/claude-mechanisms/blob/main/mechanisms/21-structural-intervention-beats-pattern-n-plus-1.md) (structural intervention beats pattern N+1 — prevent vs. endlessly adding allowlist entries).
+- **`hooks/install-press1-prevent-gate.sh`** — idempotent installer.
+- **`tests/test_press1_prevent_gate.py`** — 23 cases (masked git/gh/pipe approvals; no-new-trust abstains; dangerous-construct abstains).
+
 ## [v1.0.0] — 2026-05-10 — Stability release & public-repo polish
 
 No-code release that marks the universal-applicability subset of the toolkit as feature-complete + stable. Bundles standard public-repo artifacts that were missing.

@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 ![Built for](https://img.shields.io/badge/Built%20for-Claude%20Code-orange.svg)
-![Version](https://img.shields.io/badge/version-v1.0.0-blue.svg)
+![Version](https://img.shields.io/badge/version-v1.1.0-blue.svg)
 ![Stability](https://img.shields.io/badge/stability-stable-brightgreen.svg)
 
 > Tools that implement the operating mechanisms in [`claude-mechanisms`](https://github.com/christophecapel/claude-mechanisms).
@@ -13,7 +13,7 @@ Mechanisms describe how the work should be done. Tools enforce it. Each tool her
 
 ## Stability commitment (v1.0.0)
 
-v1.0.0 marks the universal-applicability subset of the toolkit as **feature-complete and stable**. Five themes shipped (Session Hygiene, Plan Discipline, Detection & Audit, Memory Discipline, Atomic Git Workflow), 8 distinct tools, 231 tests.
+v1.0.0 marked the universal-applicability subset of the toolkit as **feature-complete and stable**. Five themes shipped (Session Hygiene, Plan Discipline, Detection & Audit, Memory Discipline, Atomic Git Workflow). The toolkit now spans **9 distinct tools, 254 tests** (v1.1.0 adds `press1-prevent-gate`).
 
 **What stable means here:**
 
@@ -39,7 +39,15 @@ Breaking changes ship as v2.0 with a deprecation cycle, never as a silent v1.x u
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for how to propose new tools or extensions.
 
-## v0.6 — Stale-branches digest (current)
+## v1.1 — Permission friction (press1-prevent) (current)
+
+The prevention companion to `/press1-check` (audit → prevent). Claude Code's permission matcher is deterministic prefix string-matching, so a command that leads with an inline env-var assignment — `WT=/path; git -C "$WT" add x` — prompts even when `git -C:*` is already allowlisted: the leading `WT=` token matches nothing and `$WT` can't be statically resolved. `press1-prevent-gate` neutralises the prefix mask and re-applies your existing allowlist. No new trust — it only auto-approves what you already allow, and `deny > ask > defer > allow` precedence means it can never bypass a deny rule or a deny-class gate.
+
+| Tool | What it does | Implements mechanism(s) |
+|---|---|---|
+| [`press1-prevent-gate`](hooks/press1-prevent-gate.py) | PreToolUse hook on `Bash` — auto-approves a command when, after stripping a leading env-var-assignment prefix and splitting on `;`/`&&`/`\|`, every stage already matches a `Bash(...)` allow rule. Silent abstain on `$(`, pipe-to-non-allowlisted, redirection, unresolved verb, or parse failure | [#17](https://github.com/christophecapel/claude-mechanisms/blob/main/mechanisms/17-structural-checks-use-hooks.md), [#21](https://github.com/christophecapel/claude-mechanisms/blob/main/mechanisms/21-structural-intervention-beats-pattern-n-plus-1.md) |
+
+## v0.6 — Stale-branches digest
 
 Gate 6 added — a SessionStart hook that scans the current repo for local feature branches whose PRs have merged on GitHub but were never deleted. Surfaces a single info-nag listing cleanup commands once per Claude Code session. Surfaced from a real failure: 5 stale merged branches accumulated unnoticed in `claude-mechanisms` + `myOS` at v0.5.1 close.
 

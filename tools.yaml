@@ -45,6 +45,17 @@ tools:
     mechanism_ids: [21, 19]
     description: "Surface LOW-risk Bash commands that should be allow-listed. State-tracked to avoid re-surfacing already-reviewed commands. Absorbs the previously standalone claude-code-press1-check repo (archived 2026-05-08)."
 
+  - id: press1-prevent-gate
+    name: "press1-prevent-gate — auto-approve allowlisted commands masked by an env-var prefix"
+    file: hooks/press1-prevent-gate.py
+    install_script: hooks/install-press1-prevent-gate.sh
+    kind: hook
+    hook_event: PreToolUse
+    hook_matcher: "Bash"
+    introduced: v1.1.0
+    mechanism_ids: [17, 21]
+    description: "The prevention companion to /press1-check (audit -> prevent). PreToolUse hook on Bash. Emits permissionDecision:allow when, after stripping a leading env-var-assignment prefix (WT=...; git -C \"$WT\" ...) and splitting on ;/&&/|, EVERY stage already matches a Bash(...) rule in the user's settings allowlist. Closes the gap where Claude Code's deterministic prefix matcher prompts on a command it would otherwise allow but for the leading assignment masking it. No new trust: re-applies only existing allow rules; deny>ask>defer>allow precedence means it can never bypass a deny rule or deny-class gate. Silent abstain on any uncertainty (command substitution, pipe-to-non-allowlisted, redirection, unresolved verb, parse failure)."
+
   - id: plan-review-gate
     name: "plan-review-gate — Phase 1 ExitPlanMode + Phase 2 PR diff audit"
     file: hooks/plan-review-gate.py
