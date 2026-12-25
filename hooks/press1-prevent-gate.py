@@ -1,42 +1,39 @@
 #!/usr/bin/env python3
 """
-press1-prevent-gate.py — the prevention companion to /press1-check.
+press1-prevent-gate.py: the prevention companion to /press1-check.
 
 PreToolUse(Bash) hook that AUTO-APPROVES a command (permissionDecision: "allow")
-when, after neutralising a leading env-var-assignment prefix, every sub-command
-already matches a `Bash(...)` prefix rule in the user's own settings allowlist.
+when it is one line of plain reads that your own allowlist already covers, but that
+Claude Code's matcher can't recognise.
 
 Why this exists
 ---------------
-Claude Code's permission matcher is deterministic prefix string-matching. A
-command that leads with an inline assignment — `WT=/path; git -C "$WT" add x` or
-`WT=...; GIT_DIR="$WT/.git" gh pr create ...` — never matches an allow rule (the
-leading `WT=` token matches nothing and `$WT` can't be statically resolved), so
-the matcher conservatively PROMPTS even though `Bash(git -C:*)`, `Bash(gh pr:*)`
-etc. are already allowlisted. Worktree-heavy workflows hit this constantly: the
-allowlist is fine, the command *shape* defeats it. This gate closes that gap —
-run `/press1-check` to see how many of your prompts are this exact prefix-mask.
+Claude Code's permission matcher compares the start of the command with your rules. A
+command that leads with an assignment (`WT=/path; git -C "$WT" status`) matches none,
+so it prompts although `Bash(git -C:*)` is allowed. Run `/press1-check` to see how many
+of your prompts have this shape.
 
-Safety invariant — NO NEW TRUST
--------------------------------
-The gate auto-approves a command IFF every segment, after stripping recorded
-assignments, matches a prefix the user ALREADY allowlisted. It grants exactly
-what the user granted; it only fixes the mechanical failure where a leading
-assignment blocks the match. It can never approve anything not already allowed.
+Safety invariant: NO NEW TRUST, AND ONLY READS
+----------------------------------------------
+Approved only when the whole line fits a small strict grammar (see "The grammar"),
+every command in it is a known read with known options, AND each one matches a prefix
+you already allowlisted. Before v1.2.0 any allowlisted command was approved, writes
+included, and quoting could hide a second command from the check.
 
-Belt-and-braces: Claude Code precedence is deny > ask > defer > allow, and
-settings deny/ask rules are evaluated regardless of any hook `allow`. So this
-hook's `allow` can NEVER bypass a deny rule or a deny-class gate (e.g.
-git-workflow-gate's branch protection). It can only upgrade a would-be *prompt*
-into a silent *allow*.
+Belt and braces: Claude Code's precedence is deny > ask > defer > allow, and deny and
+ask rules in your settings are evaluated whatever a hook answers. So this hook's
+`allow` can't bypass a deny rule or a deny-class gate. It can only turn a would-be
+prompt into a silent allow, which is why it has to be right about what it approves.
 
-Conservative by construction: on ANY uncertainty (dangerous metacharacter,
-unparseable segment, a segment that doesn't match the allowlist, no env-var
-prefix present) the hook ABSTAINS — silent exit 0 — and the normal permission
-flow (prompt) takes over. Abstaining is always safe: worst case is the status quo.
+Anything the grammar doesn't cover gets no output, so the normal prompt takes over.
+That is always safe.
 
-Exit code is always 0. Stdlib only. No myOS-specific deps (so it ports verbatim
-to the public claude-mechanisms-tools toolkit).
+Exit code is always 0. Stdlib only, one file, no lib/ needed.
+
+Implements:
+  Mechanism #17: Structural checks use hooks, not behavioral rules
+  Mechanism #21: Structural intervention beats pattern N+1
+See https://github.com/christophecapel/claude-mechanisms
 """
 
 from __future__ import annotations
@@ -44,14 +41,272 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import sys
 from pathlib import Path
 
-ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_VAR_RE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
 # Prefixes we can't statically reason about are dropped from the allowlist.
 _UNSAFE_PREFIX_RE = re.compile(r"[*`$()|<>\n]")
+
+
+# ---------------------------------------------------------------------------
+# The grammar. Until v1.2.0 the reader split the command and looked for danger, so anything
+# it misread was approved. This one approves only what it can read in full:
+#
+#   line       = statement ((";" | "&&") statement)*
+#   statement  = assignment+ | stage ("|" stage)*
+#   stage      = assignment* command word*  ["2>&1"]
+#
+# on one line, where a word is plain characters, '...', "..." and $NAME, and a command is
+# in READ_ONLY below with only the options listed there. Everything else gets the normal
+# prompt. When a form is missing, add it here only if bash and zsh read it the same way,
+# and run tests/test_press1_prevent_gate.py: it runs generated commands in both.
+# ---------------------------------------------------------------------------
+_MAX_LENGTH = 8000
+_PLAIN = re.compile(r"[A-Za-z0-9_./:@%+,=-]+")
+_NAME = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", re.ASCII)
+_ASSIGN = re.compile(r"([A-Za-z_]\w*)=", re.ASCII)
+_STDERR = re.compile(r"2>&1(?=[ ;|]|&&|$)")
+_VALUE = re.compile(r"(?:~/|[A-Za-z0-9_./])[A-Za-z0-9_./:@%+,=-]*", re.ASCII)
+# A short name (`W=...; git -C $W ...`) is a shell variable no program reads, except these.
+_SHORT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,2}")
+_SHORT_BUT_READ = {"IFS", "ENV", "PS1", "PS2", "PS3", "PS4", "PWD", "CC", "CXX", "CPP", "LD", "AR", "AS", "TMP",
+                   "UID", "GID", "TTY"}
+# Settings allowed in front of a command: only values that start no program.
+_SETTINGS = {"GIT_DIR": _VALUE, "GIT_WORK_TREE": _VALUE, "LC_ALL": re.compile(r"[\w.-]+", re.ASCII),
+             "LANG": re.compile(r"[\w.-]+", re.ASCII), "NO_COLOR": re.compile(r"1"),
+             "GIT_EDITOR": re.compile(r"true"), "GIT_PAGER": re.compile(r"cat"), "GH_PAGER": re.compile(r"cat"),
+             "PAGER": re.compile(r"cat"), "GIT_TERMINAL_PROMPT": re.compile(r"0")}
+
+
+def harmless_assignment(name: str, value: str) -> bool:
+    """True when `name=value` on its own can't change which program runs or what a gate checks."""
+    if name in _SETTINGS:
+        return bool(_SETTINGS[name].fullmatch(value))
+    return bool(_SHORT_NAME.fullmatch(name) and _VALUE.fullmatch(value)) \
+        and name not in _SHORT_BUT_READ and name not in os.environ
+
+
+class _Unsure(Exception):
+    """The command isn't in the grammar: no approval."""
+
+
+def _word(s: str, i: int, env: dict) -> tuple[str, bool, int]:
+    """(the word at `i` with variables filled in, True when it is plain text, index after it)."""
+    out, plain, start = [], True, i
+    while i < len(s) and s[i] not in " ;|&":
+        c = s[i]
+        if c == "'":
+            end = s.find("'", i + 1)
+            if end < 0:
+                raise _Unsure
+            out.append(s[i + 1:end])
+            plain, i = False, end + 1
+        elif c == '"':
+            i, plain = i + 1, False
+            while i < len(s) and s[i] != '"':
+                if s[i] in "`!" or (s[i] == "\\" and s[i + 1:i + 2] in ("", "\\", "$", "`", '"', "!")):
+                    raise _Unsure  # any other backslash stays as it is, in both shells
+                if s[i] == "$":
+                    value, i = _variable(s, i, env)
+                    out.append(value)
+                else:
+                    out.append(s[i])
+                    i += 1
+            if i >= len(s):
+                raise _Unsure
+            i += 1
+        elif c == "$":
+            value, i = _variable(s, i, env)
+            out.append(value)
+            plain = False
+        elif c == "~" and (s[i + 1:i + 2] in ("/", "", " ") and i == start or
+                           s[i + 1:i + 2].isdigit() and i > start):  # ~/x, HEAD~1
+            out.append(c)
+            i += 1
+        else:
+            m = _PLAIN.match(s, i)
+            if not m or (c == "=" and i == start):  # zsh looks up `=name`
+                raise _Unsure
+            out.append(m.group(0))
+            i = m.end()
+    return "".join(out), plain, i
+
+
+def _variable(s: str, i: int, env: dict) -> tuple[str, int]:
+    m = _NAME.match(s, i)
+    name = m and (m.group(1) or m.group(2))
+    # zsh reads `$W:h` and `$W[1]` as part of the variable; `${W}:h` is the same in both.
+    after = s[m.end():m.end() + 1] if m else ""
+    if not m or name not in env or (m.group(1) and (after in (":", "[") if after.isascii() else True)):
+        raise _Unsure
+    return env[name], m.end()
+
+
+def read_line(s: str) -> list[list[str]]:
+    """The commands of `s`, word by word. Raises _Unsure for anything outside the grammar."""
+    if len(s) > _MAX_LENGTH or not s.isprintable():  # a newline isn't printable
+        raise _Unsure
+    env: dict[str, str] = {}
+    commands: list[list[str]] = []
+    i, piped = 0, False
+    while True:
+        stage: list[str] = []
+        assigned: dict[str, str] = {}
+        ended = False  # after `2>&1` only a separator can follow
+        while True:
+            while s[i:i + 1] == " ":
+                i += 1
+            if i >= len(s) or s[i] in ";|&":
+                break
+            if ended and not _STDERR.match(s, i):
+                raise _Unsure
+            m = _STDERR.match(s, i)
+            if m:
+                if not stage:
+                    raise _Unsure
+                ended, i = True, m.end()
+                continue
+            assign = _ASSIGN.match(s, i) if not stage else None
+            if assign:
+                name = assign.group(1)
+                value, _, i = _assigned(s, i + len(name) + 1, env)
+                if name in env or name in assigned or not harmless_assignment(name, value):
+                    raise _Unsure
+                assigned[name] = value
+                continue
+            word, plain, i = _word(s, i, env)
+            if not stage and not plain:  # `$W -rf x`, `"rm"`
+                raise _Unsure
+            stage.append(word)
+        sep = "&&" if s.startswith("&&", i) else s[i:i + 1]
+        if sep == "&" or s.startswith("||", i):
+            raise _Unsure
+        if stage:
+            commands.append(stage)  # `assigned` is this command's own: never filled in later
+        elif assigned and not piped and sep != "|":
+            env.update(assigned)
+        elif assigned or piped or sep:
+            raise _Unsure
+        if not sep:
+            return commands
+        piped = sep == "|"
+        i += len(sep)
+
+
+def _assigned(s: str, i: int, env: dict) -> tuple[str, bool, int]:
+    if i >= len(s) or s[i] in " ;|&=":
+        raise _Unsure  # an empty value
+    return _word(s, i, env)
+
+
+# ---- What may run ----------------------------------------------------------
+# Command -> the options it may have. Not here: anything that writes, starts another
+# program (awk, xargs, env, python3, find -exec) or opens an app.
+def _only(pattern: str):
+    allowed = re.compile(pattern, re.ASCII)
+    return lambda args: all(allowed.fullmatch(a) for a in args if a.startswith("-") and a != "-")
+
+
+_GIT_OPTIONS = _only(
+    r"-[a-zA-NP-Z0-9][^ O]*|--|--(?:oneline|stat|numstat|shortstat|name-only|name-status|cached|staged|all|graph|decorate|"
+    r"reverse|follow|merges|no-merges|first-parent|no-color|short|branch|porcelain|show-toplevel|show-current|verify|"
+    r"quiet|git-dir|git-common-dir|abbrev-ref|count|left-right|no-patch|patch|exit-code|check|others|exclude-standard|"
+    r"full-name|tags|branches|remotes|merge-base|is-ancestor|word-diff|no-renames|ignored|recurse-submodules)|"
+    r"--(?:format|pretty|since|until|after|before|author|grep|date|diff-filter|unified|max-count|abbrev|color|stat|"
+    r"untracked-files|porcelain|short|word-diff)=.*|--(?:since|until|after|before|author|grep|max-count)")
+_GIT_READS = {"status", "log", "show", "diff", "rev-parse", "rev-list", "ls-files", "ls-tree", "merge-base", "blame",
+              "shortlog", "grep"}
+_GIT_LISTS = {
+    "branch": re.compile(r"-[arv]+|--(?:show-current|list|all|remotes)"),
+    "remote": re.compile(r"-v"),
+    "worktree": re.compile(r"list|--porcelain"),
+    "stash": re.compile(r"list"),
+}
+
+
+def _git(args: list) -> bool:
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] == "-C" and i + 1 < len(args) and not args[i + 1].startswith("-"):
+            i += 2
+        elif args[i] == "--no-pager" or re.fullmatch(r"--(?:git-dir|work-tree)=.+", args[i]):
+            i += 1
+        else:
+            return False
+    sub, rest = (args[i], args[i + 1:]) if i < len(args) else ("", [])
+    if sub in _GIT_LISTS:
+        if sub in ("worktree", "stash") and rest[:1] != ["list"]:
+            return False
+        return all(_GIT_LISTS[sub].fullmatch(a) for a in rest)
+    return sub in _GIT_READS and _GIT_OPTIONS(rest)
+
+
+_GH_OPTIONS = _only(r"-[RqLsHBSAlacj]|--(?:repo|json|jq|state|limit|head|base|search|author|label|comments|name-only|log|"
+                    r"log-failed|workflow|branch|required|job|watch|interval|paginate|exit-status)(?:=.*)?")
+_GH_READS = {"pr": {"view", "list", "checks", "diff", "status"}, "run": {"view", "list", "watch"},
+             "issue": {"view", "list", "status"}, "repo": {"view", "list"}, "label": {"list"},
+             "workflow": {"list", "view"}, "release": {"view", "list"}}
+
+
+def _gh_api_read(args: list) -> bool:
+    """One path on GitHub itself, read only. Without -X, -f or --input `gh api` is a GET;
+    a full address or a host option would send the call elsewhere."""
+    paths, i = [], 0
+    while i < len(args):
+        if args[i] in ("-q", "--jq"):
+            i += 1
+        elif args[i].startswith("-"):
+            if not re.fullmatch(r"--paginate|--jq=.*", args[i]):
+                return False
+        else:
+            paths.append(args[i])
+        i += 1
+    return len(paths) == 1 and paths[0] != "graphql" and "://" not in paths[0] and not paths[0].startswith("//")
+
+
+_REPO = re.compile(r"(?:(?:https://)?github\.com/)?[\w.-]+/[\w.-]+", re.ASCII)
+
+
+def _on_github(args: list) -> bool:
+    """No word sends the call to another host: a link, `-R host/owner/repo`, `repo view host/...`."""
+    for i, a in enumerate(args):
+        if "://" in a and not a.startswith("https://github.com/"):
+            return False
+        named = a[len("--repo="):] if a.startswith("--repo=") else a if args[i - 1:i] in (["-R"], ["--repo"]) else None
+        if named is not None and not _REPO.fullmatch(named):
+            return False
+        if args[0] == "repo" and a.count("/") > 1 and not _REPO.fullmatch(a):
+            return False
+    return True
+
+
+def _gh(args: list) -> bool:
+    if args[:1] == ["api"]:
+        return _gh_api_read(args[1:])
+    return _on_github(args) and args[1:2] != [] and args[1] in _GH_READS.get(args[0], ()) and _GH_OPTIONS(args[2:])
+
+
+_SED_PRINTS = re.compile(r"(?:\d+|\$)(?:,(?:\d+|\$))?p(?:;(?:\d+|\$)(?:,(?:\d+|\$))?p)*")
+_FIND = _only(r"-(?:name|iname|path|type|maxdepth|mindepth|mtime|mmin|size|newer|not|o|a|print)")
+_LETTERS = _only(r"-[A-Za-z0-9]+")
+READ_ONLY = {
+    "git": _git, "gh": _gh,
+    "ls": _only(r"-[A-Za-z0-9@]+"), "cat": _LETTERS, "wc": _LETTERS, "pwd": _only(r"-[LP]"),
+    "echo": lambda args: True,
+    "head": _only(r"-(?:\d+|[nc]\d*|q|v)"), "tail": _only(r"-(?:\d+|[nc][+-]?\d*|q|v|r)"),
+    "grep": _only(r"-[A-Za-z0-9]+|--(?:include|exclude|exclude-dir|color)=.*|--"),
+    "cut": _only(r"-[dfcbs].*"), "tr": _only(r"-[cdsC]+"), "sort": _only(r"-[bdfgiMnhrRuVk0-9.,]+|-t.?"),
+    "uniq": lambda args: all(re.fullmatch(r"-[cdiu]+", a) for a in args),  # a second name is written to
+    "diff": _only(r"-[A-Za-km-z0-9]+"), "stat": _LETTERS, "file": _only(r"-[bhiIL]+"),
+    "date": lambda args: all(re.fullmatch(r"-u|\+.*", a) for a in args),  # `date 0101` sets the clock
+    "which": _only(r"-a"), "readlink": _only(r"-[fn]"), "basename": _only(r"-a"), "dirname": _only(r"$^"),
+    "cd": lambda args: len(args) == 1 and not args[0].startswith("-"),
+    "sleep": lambda args: len(args) == 1 and args[0].isdigit(),
+    "find": _FIND,
+    "jq": _only(r"-[rceSsnMC]+|--(?:arg|raw-output)"),
+    "sed": lambda args: len(args) > 1 and args[0] == "-n" and bool(_SED_PRINTS.fullmatch(args[1]))
+    and not any(a.startswith("-") for a in args[2:]),
+}
 
 
 def allow(reason: str) -> None:
@@ -67,7 +322,7 @@ def allow(reason: str) -> None:
 
 
 def abstain() -> None:
-    """Silent no-opinion (HWW #20): fall through to the normal permission flow."""
+    """Silent no-opinion (mechanism #20): fall through to the normal permission flow."""
     sys.exit(0)
 
 
@@ -122,164 +377,37 @@ def load_allow_prefixes(paths: list[str]) -> list[tuple[str, bool]]:
     return out
 
 
-_FD_DUP_4 = ("2>&1", "1>&2")
-_FD_DUP_3 = (">&1", ">&2")
-
-
-def scan_and_split(cmd: str):
-    """Quote-aware validate + split into stages on top-level `;`, `&&`, and `|`.
-
-    Pipe handling (same no-new-trust invariant): a pipe is just another stage
-    boundary — every stage is independently required to match the allowlist by
-    the caller, so `git ... | tail` auto-approves only if BOTH `git ...` and
-    `tail` are allowlisted. `cmd | sh` never approves (sh isn't allowlisted).
-
-    Returns the list of stages, or None if the command contains any shell
-    construct we refuse to reason about: command substitution (`$(`/backtick,
-    even inside double quotes), file redirection (`>`/`<` other than the
-    harmless `2>&1`/`>&1` fd-dup), subshells `()`, background/`||` `&`/`|` pairs
-    we don't model, newlines, or unbalanced quotes. Metacharacters INSIDE quotes
-    are literal text (except `$(`/backtick in double quotes, which the shell
-    still expands).
-    """
-    segments: list[str] = []
-    cur: list[str] = []
-    in_single = in_double = False
-    i, n = 0, len(cmd)
-    while i < n:
-        c = cmd[i]
-        nxt = cmd[i + 1] if i + 1 < n else ""
-        if in_single:
-            if c == "'":
-                in_single = False
-            cur.append(c)
-            i += 1
-            continue
-        if in_double:
-            if c == "`":
-                return None
-            if c == "$" and nxt == "(":
-                return None
-            if c == '"':
-                in_double = False
-            cur.append(c)
-            i += 1
-            continue
-        # outside quotes
-        if c == "'":
-            in_single = True
-            cur.append(c)
-            i += 1
-            continue
-        if c == '"':
-            in_double = True
-            cur.append(c)
-            i += 1
-            continue
-        if c == "`" or (c == "$" and nxt == "("):
-            return None
-        if c == "\n":
-            return None
-        # fd-dup (`2>&1`, `>&2`, ...) is a harmless no-op for our purposes; any
-        # OTHER `>`/`<` is file redirection -> refuse.
-        if cmd[i:i + 4] in _FD_DUP_4:
-            i += 4
-            continue
-        if cmd[i:i + 3] in _FD_DUP_3:
-            i += 3
-            continue
-        if c in "<>()":
-            return None
-        if c == "&":
-            if nxt == "&":
-                segments.append("".join(cur))
-                cur = []
-                i += 2
-                continue
-            return None  # single & = background
-        if c == "|":
-            if nxt == "|":
-                return None  # logical-or: don't reason about it
-            segments.append("".join(cur))  # pipe stage boundary
-            cur = []
-            i += 1
-            continue
-        if c == ";":
-            segments.append("".join(cur))
-            cur = []
-            i += 1
-            continue
-        cur.append(c)
-        i += 1
-    if in_single or in_double:
-        return None  # unbalanced quotes
-    segments.append("".join(cur))
-    return segments
-
-
-def _subst(token: str, env: dict[str, str]) -> str:
-    def repl(m: re.Match) -> str:
-        name = m.group(1) or m.group(2)
-        return env.get(name, m.group(0))
-    return _VAR_RE.sub(repl, token)
-
-
-def _matches(effective: str, prefixes: list[tuple[str, bool]]) -> bool:
+def _matches(words: list[str], prefixes: list[tuple[str, bool]]) -> bool:
+    """Word by word: `"git status"` in quotes is one word, a program of that name."""
     for pref, is_prefix in prefixes:
-        if is_prefix:
-            if effective == pref or effective.startswith(pref + " "):
-                return True
-        elif effective == pref:
+        wanted = pref.split()
+        if words[:len(wanted)] == wanted and (is_prefix or len(words) == len(wanted)):
             return True
     return False
 
 
-def evaluate(command: str, prefixes: list[tuple[str, bool]]) -> bool:
-    """True iff the command is safe to auto-approve.
+_NAMES_A_REPO = re.compile(r"\bGIT_(?:DIR|WORK_TREE)=")
 
-    Requires: parses cleanly; EVERY real (sub)command matches an existing allow
-    prefix; and the command has a feature that defeats Claude Code's static
-    matcher and would otherwise prompt — a leading env-var assignment OR more
-    than one stage (`;`/`&&`/`|`). A single bare already-allowlisted command
-    isn't emitted on (HWW #20: it already passes without us).
-    """
-    segments = scan_and_split(command)
-    if segments is None:
+
+def evaluate(command: str, prefixes: list[tuple[str, bool]]) -> bool:
+    """True iff every command in the line is a read this file knows, already on the user's
+    allowlist, and the line has something that defeats Claude Code's own matcher (a variable
+    in front, or several commands). A single plain command is left to it (mechanism #20)."""
+    try:
+        commands = read_line(command.strip(" "))
+    except _Unsure:
         return False
-    env: dict[str, str] = {}
-    saw_assignment = False
-    real_cmds = 0
-    for seg in segments:
-        seg = seg.strip()
-        if not seg:
-            continue
-        try:
-            tokens = shlex.split(seg)
-        except ValueError:
+    for words in commands:
+        check = READ_ONLY.get(words[0])
+        if check is None or not check(words[1:]) or not _matches(words, prefixes):
             return False
-        if not tokens:
-            continue
-        i = 0
-        while i < len(tokens) and ASSIGN_RE.match(tokens[i]):
-            name, _, val = tokens[i].partition("=")
-            env[name] = val
-            saw_assignment = True
-            i += 1
-        rest = tokens[i:]
-        if not rest:
-            continue  # pure-assignment segment
-        resolved = [_subst(tok, env) for tok in rest]
-        # The command name must be fully resolved — never auto-approve a command
-        # whose verb is still an unknown variable (`$CMD -rf /`).
-        if "$" in resolved[0]:
-            return False
-        effective = " ".join(resolved)
-        if not _matches(effective, prefixes):
-            return False
-        real_cmds += 1
-    if real_cmds == 0:
+    # A repo's own settings can start a program, so git in another folder needs the rule
+    # that says git may work in any folder: Bash(git -C:*) or Bash(git:*).
+    programs = {words[0] for words in commands}
+    if programs & {"git", "gh"} and ("cd" in programs or _NAMES_A_REPO.search(command)) \
+            and not _matches(["git", "-C", "anywhere"], prefixes):
         return False
-    return saw_assignment or real_cmds > 1
+    return bool(commands) and (len(commands) > 1 or bool(_ASSIGN.match(command.strip(" "))))
 
 
 def main() -> None:
@@ -287,18 +415,20 @@ def main() -> None:
         hook_input = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         abstain()
+    if not isinstance(hook_input, dict):
+        abstain()
     if (hook_input.get("tool_name") or hook_input.get("toolName", "")) != "Bash":
         abstain()
     tool_input = hook_input.get("tool_input") or hook_input.get("toolInput", {})
-    command = (tool_input or {}).get("command", "") or ""
-    if not command.strip():
+    command = tool_input.get("command") if isinstance(tool_input, dict) else ""
+    if not isinstance(command, str) or not command.strip():
         abstain()
     prefixes = load_allow_prefixes(settings_paths())
     if not prefixes:
         abstain()
     if evaluate(command, prefixes):
-        allow("press1-prevent: matches an existing allowlist rule masked by an "
-              "env-var-assignment prefix (no new trust; deny rules still apply)")
+        allow("press1-prevent: a line of plain reads, each one already on your "
+              "allowlist (no new trust; deny rules still apply)")
     abstain()
 
 
