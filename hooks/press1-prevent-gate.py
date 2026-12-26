@@ -225,10 +225,13 @@ _GIT_LONG = (
     "--show-current --verify --quiet --git-dir --git-common-dir --abbrev-ref --count --left-right --no-patch --patch "
     "--exit-code --check --others --exclude-standard --full-name --tags --branches --remotes --is-ancestor "
     "--word-diff --no-renames --ignored --since --until --after --before --author --grep --max-count ")
-# What a commit format may ask for: hashes, people, dates, subject, body, refs, colours, padding.
-# `%G?` starts gpg, and any other name (`--pretty=x`) is looked up in the repo's settings.
-_PLACEHOLDER = (r"%[-+ ]?(?:[HhTtPpdDSesfbBNmn%]|[ac][nNeElLdDrtiIsh]|g[dDnNeEs]|x[0-9a-fA-F]{2}|"
-                r"C(?:red|green|blue|reset|\([\w #,-]*\))|w\([\d,]*\)|(?:<|>|>>|><)\|?\([\w ,-]*\))")
+# A commit format is read whole: text without a `%`, or a `%` directly followed by a listed
+# placeholder (hashes, people, dates, subject, body, refs, colours, `%n`, `%x25`), which may
+# have `+`, `-`, a space or one padding in front. `%G?` starts gpg, and so does `%+%G?`: git
+# reads `%%` in more than one way, so it isn't listed. Any other name (`--pretty=x`) is
+# looked up in the repo's settings.
+_PLACEHOLDER = (r"(?:%(?:<|>|>>|><)\|?\([\w ,-]*\))?%[-+ ]?(?:[HhTtPpdDSesfbBNmn]|[ac][nNeElLdDrtiIsh]|"
+                r"g[dDnNeEs]|x[0-9a-fA-F]{2}|C(?:red|green|blue|reset|\([\w #,-]*\))|w\([\d,]*\))")
 _FORMAT = (rf"(?:t?format:(?:[^%]|{_PLACEHOLDER})*|[^%]*{_PLACEHOLDER}(?:[^%]|{_PLACEHOLDER})*|"
            r"|oneline|short|medium|full|fuller|reference|email|mboxrd|raw)")
 _GIT_VALUES = (rf"--(?:format|pretty)={_FORMAT}|" r"--(?:since|until|after|before|author|grep|date)=.*|"
@@ -301,19 +304,30 @@ def _gh_api_read(args: list) -> bool:
     return len(paths) == 1 and paths[0] != "graphql" and "://" not in paths[0] and not paths[0].startswith("//")
 
 
+# A repo is owner/name on github.com, nothing else: `git@host:o/r`, `host/o/r` and links to
+# other places send the call there.
 _REPO = re.compile(r"(?:(?:https://)?github\.com/)?[\w.-]+/[\w.-]+", re.ASCII)
+_GITHUB_LINK = re.compile(r"https://github\.com/[\w./#?=&%+-]+", re.ASCII)
+_GH_NAME = re.compile(r"(?!.*//)[\w./#:+-]+", re.ASCII)  # a number, a branch, a tag, a workflow file
+_GH_TAKES_VALUE = set("-R -q -L -s -H -B -S -A -l -a -j --repo --json --jq --state --limit --head --base --search "
+                      "--author --label --workflow --branch --job --interval".split())
 
 
 def _on_github(args: list) -> bool:
-    """No word sends the call to another host: a link, `-R host/owner/repo`, `repo view host/...`."""
-    for i, a in enumerate(args):
-        if "://" in a and not a.startswith("https://github.com/"):
-            return False
-        named = a[len("--repo="):] if a.startswith("--repo=") else a if args[i - 1:i] in (["-R"], ["--repo"]) else None
-        if named is not None and not _REPO.fullmatch(named):
-            return False
-        if args[0] == "repo" and a.count("/") > 1 and not _REPO.fullmatch(a):
-            return False
+    """No word of `gh <group> <action> ...` sends the call to another host."""
+    before = ""
+    for a in args[2:]:
+        if before in ("-R", "--repo") or a.startswith("--repo="):
+            if not _REPO.fullmatch(a[len("--repo="):] if a.startswith("--repo=") else a):
+                return False
+        elif before not in _GH_TAKES_VALUE and not a.startswith("-"):
+            if args[0] == "repo":
+                named = _REPO.fullmatch(a) or re.fullmatch(r"[\w.-]+", a, re.ASCII)  # `repo list owner`
+            else:
+                named = _GITHUB_LINK.fullmatch(a) or _GH_NAME.fullmatch(a)
+            if not named:
+                return False
+        before = a
     return True
 
 

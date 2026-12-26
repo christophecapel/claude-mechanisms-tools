@@ -329,7 +329,7 @@ def _commands(command: str, cwd: str | Path | None, outer: dict):
     start = {k: _as_text(v) for k, v in os.environ.items() if not k.startswith("GIT_")}
     # One state per scope: [variables, exported ones, folder, folders pushd left behind].
     scopes: dict[tuple, list] = {(): [[{**start, **outer}, dict(outer), Path(cwd) if cwd else None, ()]]}
-    printed = None  # what the last command prints, when it is an echo
+    printed = None  # what the last command prints, when it is an echo or a heredoc given to cat
     for stage in _Scanner(command).stages:
         for depth in range(1, len(stage.scope) + 1):  # a substitution starts as a copy
             key = stage.scope[:depth]
@@ -355,6 +355,8 @@ def _commands(command: str, cwd: str | Path | None, outer: dict):
             yield _Command(words, given, workdir, printed if stage.piped and stage.stdin is None else stage.stdin)
         echo = words[:1] in (["echo"], ["printf"])
         printed = " ".join(w for w in words[1:] if not re.fullmatch(r"-[neE]+", w)) if echo else None
+        if words[:1] == ["cat"] and stage.stdin is not None and len(_without_redirects(words)) == 1:
+            printed = stage.stdin  # cat <<E | bash
         for _ in range(min(stage.closes, len(stack) - 1)):
             stack.pop()
 

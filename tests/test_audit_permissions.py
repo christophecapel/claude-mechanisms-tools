@@ -21,7 +21,7 @@ class TestRisk(unittest.TestCase):
         "eval exec source . command builtin xargs env sudo doas su time nohup nice timeout watch parallel "
         "find fd awk gawk sed vim ssh scp sftp curl wget nc rsync npm npx yarn pnpm pip pip3 uv brew make cargo go "
         "docker podman kubectl git gh rm rmdir mv cp tee dd ln truncate chmod chown kill pkill touch mkdir tar "
-        "sort uniq diff file tree less rg date cd export set trap crontab launchctl security defaults open "
+        "jq sort uniq diff file tree less rg date cd export set trap crontab launchctl security defaults open "
         "for while if until { ! some-tool-nobody-listed ./ls /tmp/cat LS").split()
 
     def risk(self, command):
@@ -41,7 +41,7 @@ class TestRisk(unittest.TestCase):
 
     def test_known_reads_are_safe(self):
         for command in ("ls", "ls -la ~/x", "cat a b", "head -5 f | wc -l", "grep -rn 'rm -rf; kill' src", "pwd; ls",
-                        "ls missing 2>/dev/null | head", "cat f 2>&1", "echo done", "jq .a f.json || true"):
+                        "ls missing 2>/dev/null | head", "cat f 2>&1", "echo done", "cut -d: -f1 f || true"):
             self.assertEqual(audit.explain_risk(command), ("LOW", "read-only"), command)
 
     def test_a_hidden_command_is_never_safe(self):

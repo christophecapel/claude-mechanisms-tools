@@ -13,7 +13,7 @@ Mechanisms describe how the work should be done. Tools enforce it. Each tool her
 
 ## Stability commitment (v1.0.0)
 
-v1.0.0 marked the universal-applicability subset of the toolkit as **feature-complete and stable**. Five themes shipped (Session Hygiene, Plan Discipline, Detection & Audit, Memory Discipline, Atomic Git Workflow). The toolkit now spans **9 distinct tools, 308 tests**.
+v1.0.0 marked the universal-applicability subset of the toolkit as **feature-complete and stable**. Five themes shipped (Session Hygiene, Plan Discipline, Detection & Audit, Memory Discipline, Atomic Git Workflow). The toolkit now spans **9 distinct tools, 310 tests**.
 
 **What stable means here:**
 

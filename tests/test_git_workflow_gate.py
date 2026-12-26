@@ -619,7 +619,8 @@ class TestRealForms(unittest.TestCase):
 
     def test_message_forms(self):
         for command in ('git commit -am "did stuff"', 'git commit --message="did stuff"', 'git commit -m"did stuff"',
-                        "git commit -F - <<'EOF'\ndid stuff\nEOF", 'M="did stuff"; git commit -m "$M"'):
+                        "git commit -F - <<'EOF'\ndid stuff\nEOF", "git commit -mwip",
+                        "git commit -m wip --no-verify", 'M="did stuff"; git commit -m "$M"'):
             with self.subTest(command):
                 self.assertDenied(command, self.feat, "format invalid")
 
@@ -669,10 +670,21 @@ class TestRealForms(unittest.TestCase):
 
     def test_popd_goes_back(self):
         self.assertIsNone(self.ask("pushd /x; popd; git status", self.feat))
-        self.assertDenied("pushd /x; git status; popd", self.feat, "Do not chain")
+        self.assertIn("Do not chain", context(self.ask("pushd /x; git status; popd", self.feat)))
+
+    def test_other_ways_to_move_first_are_warned_about(self):
+        for command in ("pushd /x; git status", "cd /x\ngit status", "cd $(git rev-parse --show-toplevel) && git status"):
+            with self.subTest(command):
+                out = self.ask(command, self.feat)
+                self.assertIsNone(decision(out))
+                self.assertIn("Do not chain", context(out))
+        self.assertDenied("cd /x && git status", self.feat, "Do not chain")
+        # the rest of the call is still checked
+        self.assertDenied(f'cd {self.main}\ngit commit -m "feat: x"', self.feat, "Cannot commit to main")
 
     def test_piped_into_a_shell_or_spelled_with_a_backslash(self):
-        for command in ("echo 'git commit -m x' | bash", 'g\\it commit -m "feat: x"', "g''it commit -m 'feat: x'"):
+        for command in ("echo 'git commit -m x' | bash", "cat <<E | bash\ngit commit -m x\nE", "cat <<'E' | sh\ngit commit -m x\nE",
+                        'g\\it commit -m "feat: x"', "g''it commit -m 'feat: x'"):
             with self.subTest(command):
                 self.assertDenied(command, self.main, "Cannot commit to main")
 

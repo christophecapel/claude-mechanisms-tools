@@ -75,13 +75,14 @@ MEDIUM_RISK_PATTERNS = [
 ]
 
 # LOW: only these. The suggested rule covers the whole program with any option, so a program
-# is here only if none of its options writes a file, changes a setting or starts another
-# program. That is why sort (-o), diff (-l), file (-C) and find (-exec) are missing.
+# is here only if none of its options writes a file, changes a setting, starts another
+# program or prints the environment. That is why sort (-o), diff (-l), file (-C), find (-exec)
+# and jq (env) are missing.
 # Anything not listed is at least MEDIUM: unknown is never "safe to add".
 KNOWN_READS = {
     "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "cut", "tr", "nl", "cmp",
     "stat", "readlink", "realpath", "basename", "dirname", "pwd", "du", "df",
-    "echo", "true", "false", "sleep", "which", "whoami", "id", "uname", "jq",
+    "echo", "true", "false", "sleep", "which", "whoami", "id", "uname",
 }
 
 # Program -> risk and the reason shown next to the suggestion. First match wins.
@@ -104,6 +105,7 @@ _PROGRAMS = [
     (r"touch|mkdir|mktemp|zip|gzip|gunzip", "MEDIUM", "creates or changes files"),
     (r"sort|uniq|diff|file|tree|less|more|man|rg|xxd|date|hostname", "MEDIUM",
      "mostly reads, but some options write, change settings or run a program"),
+    (r"jq", "MEDIUM", "mostly reads, but a filter can print the environment, tokens included"),
     (r"cd|pushd|popd|export|unset|set", "MEDIUM", "changes what the next command acts on"),
     (r"[A-Za-z_]\w*\+?=.*", "MEDIUM", "starts with a variable, so any command can follow"),
 ]

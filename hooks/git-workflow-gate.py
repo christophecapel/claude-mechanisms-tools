@@ -180,6 +180,12 @@ def allow():
 
 # --- Parsers ---
 
+# `cd <dir> && git ...` or with `;`, written plainly: denied. The other ways to move first
+# (pushd, `cd` on a line of its own, `cd $(...)`...) are often normal work: warned about.
+_PLAIN_CD_CHAIN = re.compile(
+    r"\bcd\s+\S+(?:\s*(?:&&|;)\s*[^&;\n]+?)*?\s*(?:&&|;)\s*git\b(?!\s+-C)[^\n;]*")
+
+
 def detect_cd_git_chain(command_str):
     """Detect a `cd <dir>` followed by a bare `git ...` in one command.
 
@@ -655,7 +661,7 @@ def main():
     if mode == "--pre-tool-use":
         offender = detect_cd_git_chain(command)
         if offender:
-            deny(
+            (deny if _PLAIN_CD_CHAIN.search(command) else warn_later)(
                 f"Do not chain `cd <dir> && git ...`. Found: `{offender}`. "
                 f"Use `git -C <dir> ...` or the Bash tool's `cwd` parameter "
                 f"instead. Chained `cd` leaks shell state and has caused "

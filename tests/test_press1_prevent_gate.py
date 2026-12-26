@@ -13,6 +13,7 @@ HiddenCommandFuzz runs what the hook approves in bash and zsh. More of it, by ha
   python3 -m tests.test_press1_prevent_gate --fuzz 200000
 OptionFuzz does the same with the options of every read, in a real git repo:
   python3 -m tests.test_press1_prevent_gate --fuzz-options 60000
+  python3 -m tests.test_press1_prevent_gate --fuzz-formats
 """
 import json
 import subprocess
@@ -237,23 +238,32 @@ class ExactOptions(unittest.TestCase):
 
     REFUSED = (
         "git log -q-output=marker -p", "git show -q-output=x", "git blame -l-output=x f", "git shortlog -n-output=x HEAD",
-        "git log -q-ext-diff -p", "git log --outpu=x", "git diff --ext", "git log --format=%G?", "git log --pretty=format:%GS",
+        "git log -q-ext-diff -p", "git log --outpu=x", "git diff --ext", "git log '--format=%G?'", "git log --pretty=format:%GS",
         "git grep -nOless a", "git log -p-output=x", "git diff -b-output=x", "sort -ro x f", "sort -k1o x f", "sort -uox f",
         "sort -T. f", "file -bC", "diff -ul f g", "uniq f x", "date -r1 0101", "sed -ni 1p f", "sed -n -i 1p f",
         "find . -delete", "find . -fprint x", "find . -name -delete", "tail -f f", "gh pr view 1 -w", "gh pr view 1 --web=true",
         "gh pr view 1 -cw", "gh run view 1 --lo", "git log -1 '--format=%+G?'", "git log -1 '--format=%-GS'", "git log -1 '--format=% GS'",
-        "git show --pretty=format:%+GK", "git shortlog --format=%+GS HEAD", "git rev-list --format=%+G? HEAD",
-        "git log --format=%<(9)%G?", "git log --format=%h%zz", "git log --format=%", "git log --pretty=named", "git log --format=named",
-        "git log --format=%(describe)", "gh pr view 1 -R evil.com/o/r", "gh pr view https://evil.com/o/r/pull/1",
+        "git show --pretty=format:%+GK", "git shortlog --format=%+GS HEAD", "git rev-list '--format=%+G?' HEAD",
+        "git log '--format=%<(9)%G?'", "git log --format=%h%zz", "git log --format=%", "git log --pretty=named", "git log --format=named",
+        "git log '--format=%(describe)'",
+        "git log -1 '--format=%+%G?'", "git log -1 '--format=%-%G?'", "git log -1 '--format=% %G?'", "git log '--format=%<(5)%Cred%%G?'",
+        "git rev-list '--format=%+%G?' HEAD", "git shortlog '--format=%+%G?' HEAD", "git log --format=%%", "git log '--format=%h %% %s'",
+        "git log '--format=%<(5)'", "git log '--format=%<(5) %h'", "git log '--format=%+<(5)%h'", "git log --format=%h%", "git log '--format=%x2%G?'",
+        "gh repo view git@localhost:o/r", "gh pr view 1 -R git@localhost:o/r", "gh pr list --repo git@localhost:o/r",
+        "gh repo list git@localhost:o", "gh repo view ssh://localhost/o/r", "gh pr view http://localhost/o/r/pull/1",
+        "gh issue view https://localhost/o/r/issues/1", "gh run view git@localhost:o/r", "gh release view //localhost/x",
+        "gh pr view https://github.com@localhost/o/r/pull/1", "gh repo view HTTPS://localhost/o/r", "gh pr view 1 -R evil.com/o/r", "gh pr view https://evil.com/o/r/pull/1",
         "gh repo view evil.com/o/r", "gh pr view 1 --repo=evil.com/o/r", "gh pr view 1 --template x", "gh pr view 1 --json a -q env",
         "gh pr view 1 --json a --jq '.a|$ENV.X'", "gh pr view 1 --json a --jq=env.X", "gh api repos/o/r -q env.GH_TOKEN",
-        "jq -n env", "jq -n '$ENV.HOME'", "jq -r '[env]' f", "find . -printf %p", "git for-each-ref --format=%(refname)", "jq -rf x", "stat -Lt f")
+        "jq -n env", "jq -n '$ENV.HOME'", "jq -r '[env]' f", "find . -printf %p", "git for-each-ref '--format=%(refname)'", "jq -rf x", "stat -Lt f")
     READS = (
         "git log --oneline -5", "git log -n 5 -p -- f", "git log -S foo --since=6h", "git log -L10,20:a-b.py", "git diff -U0 HEAD",
         "git show --stat HEAD", "git status -sb", "git status -uno --porcelain=v1", "git grep -il -A3 foo -- d", "git branch -vv",
         "git blame -L 10,20 f", "git rev-list --count --left-right a...b", "git ls-tree -r --name-only HEAD",
-        "git log '--format=%C(auto)%h%Creset %<(20,trunc)%an %+b%n%x09%%'", "git log --pretty=oneline", "git log --pretty=format:%H",
+        "git log '--format=%C(auto)%h%Creset %<(20,trunc)%an %+b%n%x09'", "git log '--format=%x25G?'", "git log --pretty=oneline", "git log --pretty=format:%H",
         "git show --format= --stat", "gh pr view 1 -R o/r", "gh pr view https://github.com/o/r/pull/1", "gh repo view o/r",
+        "gh repo view https://github.com/o/r", "gh repo list o", "gh pr view feature/a-b", "gh pr diff o:branch", "gh release view v1.2",
+        "gh pr list --search 'is:open a/b/c' --author @me", "gh issue view https://github.com/o/r/issues/1", "gh workflow view ci.yml",
         "jq -r .env f", "git log '--format=%h %ad %s' --date=format:%d/%m", "ls -laT", "grep -rniE a d", "grep -A12 -B2 a f", "head -c 500 f",
         "tail -n +5 f", "sort -rn -k2,2nr -t: f", "cut -d: -f1,3- f", "wc -lc f", "stat -f %z f", "find . -name x -maxdepth 2",
         "jq -rc .a f", "diff -u f g", "sed -n 5,9p f", "gh pr view 1 --json state -q .state", "gh run view 5 --log-failed")
@@ -342,8 +352,8 @@ class OptionFuzz(unittest.TestCase):
         "sed": "-n_1,2p f", "echo": "-n a",
     }
     # Options that write or start a program somewhere, and names a write would show up under.
-    FORMATS = ("%G? %GG %GS %GK %GF %GP %GT %+G? %-GS %h %H %an %ad %s %+b %n %x25 %% %< %<(9) %C(red) %( %w(9) % %C G? GS "
-               "named oneline format: tformat: %(trailers) %gd").split()
+    # Raw pieces of a commit format, not whole placeholders: `%+%G?` hides between two of them.
+    FORMAT_PIECES = ("%", "%", "%", "+", "-", " ", "<(5)", "C", "red", "(red)", "G", "G", "?", "x25", "h", "an", "n", "w(9)", "format:", "named")
     HARM = ("--output=new --output=new --output=new -output=new --output new -o new -onew -o -O -Oless --ext-diff -ext-diff --open-files-in-pager "
             "--open-files-in-pager=less --textconv --show-signature --format=%G? --pretty=%GS --contents=f --paginate "
             "-delete -exec touch {} + ; -ok -fprint -fls -f0 -l -i -i.bak -C -m f -T . --files0-from=f --compress-program=less "
@@ -380,13 +390,21 @@ class OptionFuzz(unittest.TestCase):
                     new = "-" + rnd.choice(letters) + rnd.choice(("", "-")) + new.lstrip("-")
                 elif kind == 6:  # a commit format
                     new = rnd.choice(("--format=", "--pretty=", "--pretty=format:")) + "".join(
-                        rnd.choice(cls.FORMATS) + rnd.choice(("", "", " ")) for _ in range(rnd.randint(1, 3)))
+                        rnd.choice(cls.FORMAT_PIECES) for _ in range(rnd.randint(2, 8)))
                     words.insert(0, new)  # before the operands, or git takes it for one
                     continue
                 elif kind == 4:
                     new += rnd.choice(("=new", "new", "=", "=less"))
                 words.insert(rnd.randint(0, len(words)), new)
             yield program + [part for w in words for part in w.split("_")]
+
+    @staticmethod
+    def format_commands(evaluate, pieces, size):
+        """Every format of up to `size` pieces that the gate approves and that has a G in it."""
+        import itertools
+        found = {"".join(p) for n in range(1, size + 1) for p in itertools.product(pieces, repeat=n)}
+        return [("git", "log", "-1", f"--format={f}") for f in sorted(found)
+                if "G" in f and "%" in f and evaluate(f"W=1; git log -1 '--format={f}'", [("git", True)])]
 
     @staticmethod
     def make_repo(folder):
@@ -434,7 +452,7 @@ class OptionFuzz(unittest.TestCase):
         import shlex
         import shutil
         prefixes = [(p, True) for p in ("git", *cls.OTHER)]
-        seen = {tuple(c) for c in cls.commands(count, seed)} | {tuple(c.split()) for c in extra}
+        seen = {tuple(c) for c in cls.commands(count, seed)} | {c if isinstance(c, tuple) else tuple(c.split()) for c in extra}
         approved = [c for c in sorted(seen) if evaluate("W=1; " + shlex.join(c), prefixes)]
         bad, folder = [], None
         for command in approved:
@@ -467,6 +485,14 @@ class OptionFuzz(unittest.TestCase):
         self.assertEqual({c[1] if c[0] == "git" else c[0] for c in approved}, set(self.GIT) | set(self.OTHER))
         self.assertEqual(bad, [])
 
+    def test_no_approved_format_starts_gpg(self):
+        import random
+        evaluate = load_gate().evaluate
+        formats = self.format_commands(evaluate, ("%", "+", " ", "<(5)", "Cred", "G?", "x25", "h"), 5)
+        self.assertGreater(len(formats), 100)
+        _, bad = self.fuzz(0, 0, evaluate, random.Random(3).sample(formats, 100))
+        self.assertEqual(bad, [])
+
     def test_the_fuzz_sees_a_write_and_a_started_program(self):
         harmful = ("git log -q-output=new -p", "git log -p --ext-diff", "git log --format=%G?", "git log --format=%+G?",
                    "git log --pretty=named", "sort -o new f", "uniq f new")
@@ -484,6 +510,13 @@ def load_gate(path=GATE):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--fuzz-formats"]:
+        gate = load_gate(sys.argv[2] if len(sys.argv) > 2 else GATE)
+        formats = OptionFuzz.format_commands(gate.evaluate, ("%", "+", "-", " ", "<(5)", "Cred", "G?", "x25", "h"), 5)
+        import random
+        ok, harm = OptionFuzz.fuzz(0, 0, gate.evaluate, random.Random(1).sample(formats, min(len(formats), 3000)))
+        print(f"{len(formats)} approved formats with a G, {len(ok)} commands run, {len(harm)} started a program", harm[:8])
+        sys.exit(bool(harm))
     if sys.argv[1:2] == ["--fuzz-options"]:
         gate = load_gate(sys.argv[3] if len(sys.argv) > 3 else GATE)
         ok, harm = OptionFuzz.fuzz(int(sys.argv[2]), 1, gate.evaluate, OptionFuzz.LITERAL)
