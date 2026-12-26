@@ -28,6 +28,8 @@ import argparse
 import calendar
 import json
 import os
+import re
+import shlex
 import sys
 import time
 from datetime import datetime
@@ -72,20 +74,104 @@ MEDIUM_RISK_PATTERNS = [
     "docker", "kubectl",
 ]
 
-# LOW: read-only or local-only. Safe to auto-approve.
-# Everything not matching HIGH or MEDIUM is LOW by default.
+# LOW: only these. The suggested rule covers the whole program with any option, so a program
+# is here only if none of its options writes a file, changes a setting or starts another
+# program. That is why sort (-o), diff (-l), file (-C) and find (-exec) are missing.
+# Anything not listed is at least MEDIUM: unknown is never "safe to add".
+KNOWN_READS = {
+    "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "cut", "tr", "nl", "cmp",
+    "stat", "readlink", "realpath", "basename", "dirname", "pwd", "du", "df",
+    "echo", "true", "false", "sleep", "which", "whoami", "id", "uname", "jq",
+}
+
+# Program -> risk and the reason shown next to the suggestion. First match wins.
+_PROGRAMS = [
+    (r"(?:ba|z|k|c|tc|da|fi|a)?sh|pwsh|busybox|python[\d.]*|pypy[\d.]*|node|nodejs|deno|bun|ruby|irb|perl[\d.]*|"
+     r"php|lua|tclsh|expect|osascript|swift|java|go|cargo|Rscript|"
+     r"eval|exec|source|\.|command|builtin|trap|alias|"
+     r"xargs|env|sudo|doas|su|time|nohup|nice|timeout|gtimeout|caffeinate|setsid|parallel|watch|script|"
+     r"screen|tmux|at|batch|crontab|launchctl|hyperfine|find|fd|g?awk|mawk|nawk|g?sed|vim?|nvim|emacs|ed|ex|"
+     r"npm|npx|yarn|pnpm|pip[\d.]*|pipx|uv|uvx|brew|g?make|cmake|gradle|mvn|docker|podman|kubectl|"
+     r"ssh|claude", "HIGH", "can run any other program"),
+    (r"for|while|until|if|case|select|function|do|then|else|\{|!", "HIGH", "starts a shell block, which can hold any command"),
+    (r"rm|rmdir|unlink|mv|cp|tee|dd|ln|install|truncate|shred|rsync|unzip|tar|patch", "HIGH",
+     "can overwrite, move or delete files"),
+    (r"chmod|chown|chgrp|chflags|xattr|kill|pkill|killall|shutdown|reboot|diskutil|defaults|security", "HIGH",
+     "changes permissions, processes or system settings, or reads secrets"),
+    (r"git", "MEDIUM", "can also push, delete and run hooks; allow single subcommands instead, like git status"),
+    (r"gh", "MEDIUM", "can also merge, close and delete on GitHub; allow single subcommands instead, like gh pr view"),
+    (r"curl|wget|scp|sftp|ftp|nc|ncat|telnet", "MEDIUM", "reaches other machines and can send your files"),
+    (r"touch|mkdir|mktemp|zip|gzip|gunzip", "MEDIUM", "creates or changes files"),
+    (r"sort|uniq|diff|file|tree|less|more|man|rg|xxd|date|hostname", "MEDIUM",
+     "mostly reads, but some options write, change settings or run a program"),
+    (r"cd|pushd|popd|export|unset|set", "MEDIUM", "changes what the next command acts on"),
+    (r"[A-Za-z_]\w*\+?=.*", "MEDIUM", "starts with a variable, so any command can follow"),
+]
+_PROGRAMS = [(re.compile(names, re.DOTALL), risk, reason) for names, risk, reason in _PROGRAMS]
+
+_UNKNOWN = "not on the short list of known read-only commands"
+_UNREADABLE = "uses shell syntax this check can't read"
+# Output thrown away or merged: harmless, so it doesn't make a line unreadable.
+_QUIET = re.compile(r"(?<=\s)(?:[12]?>&[12]|[12&]?> ?/dev/null)(?=[\s;|&]|$)")
+
+
+def _first_word(command: str) -> str:
+    """The program a rule for this command would name; `ls;` is ls."""
+    words = command.split()
+    return words[0].rstrip(";&|") if words else command
+
+
+def _programs(command: str) -> tuple:
+    """(the first word of each command in the line, True when the whole line could be read)."""
+    first = [_first_word(command)]
+    if re.search(r"`|\$[({'\"]", command):
+        return first, False
+    lexer = shlex.shlex(_QUIET.sub(" ", command), posix=True, punctuation_chars=";|&<>()\n")
+    lexer.whitespace, lexer.commenters, lexer.whitespace_split = " \t", "", True
+    try:
+        words = list(lexer)
+    except ValueError:  # an open quote
+        return first, False
+    found, start = [], True
+    for word in words:
+        if word and not word.strip(";|&<>()\n"):
+            if set(word) & set("<>()"):  # a redirect or a subshell
+                return first + found, False
+            start = True
+        elif word[:1] == "#":
+            return first + found, False
+        elif start:
+            found.append(word)
+            start = False
+    return first + found, True
+
+
+def explain_risk(command: str) -> tuple:
+    """(risk, reason in a few words) for a command and for the rule its first word would become."""
+    programs, readable = _programs(command)
+    if readable and all(p in KNOWN_READS for p in programs):
+        return "LOW", "read-only"
+    found = []
+    for program in programs:
+        name = program if "=" in program else program.rsplit("/", 1)[-1]
+        for names, risk, reason in _PROGRAMS:
+            if names.fullmatch(name):
+                if program != programs[0]:
+                    reason = f"seen with {name.split('=')[0]}, which {reason}"
+                found.append((risk, reason))
+                break
+    cmd_lower = command.lower()
+    if any(pattern.lower() in cmd_lower for pattern in HIGH_RISK_PATTERNS):
+        found.append(("HIGH", "destructive or hard to reverse"))
+    if any(pattern.lower() in cmd_lower for pattern in MEDIUM_RISK_PATTERNS):
+        found.append(("MEDIUM", "has side effects outside the local repo"))
+    found.append(("MEDIUM", _UNKNOWN if readable else _UNREADABLE))
+    return max(found, key=lambda f: RISK_ORDER[f[0]])  # the first of the highest
 
 
 def classify_risk(command: str) -> str:
     """Classify a command's risk level."""
-    cmd_lower = command.lower()
-    for pattern in HIGH_RISK_PATTERNS:
-        if pattern.lower() in cmd_lower:
-            return "HIGH"
-    for pattern in MEDIUM_RISK_PATTERNS:
-        if pattern.lower() in cmd_lower:
-            return "MEDIUM"
-    return "LOW"
+    return explain_risk(command)[0]
 
 
 RISK_LABELS = {
@@ -95,9 +181,9 @@ RISK_LABELS = {
 }
 
 RISK_ADVICE = {
-    "HIGH": "KEEP GATED -- destructive or hard to reverse",
-    "MEDIUM": "REVIEW -- has side effects outside local repo",
-    "LOW": "SAFE TO ADD -- read-only or local-only",
+    "HIGH": "KEEP GATED",
+    "MEDIUM": "REVIEW",
+    "LOW": "SAFE TO ADD",
 }
 
 RISK_ORDER = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
@@ -344,32 +430,33 @@ def audit_session(path: Path, prefixes: list[str]) -> list[dict]:
                     cmd_stripped = cmd.strip()
                     matched = any(cmd_stripped.startswith(p) for p in prefixes)
                     if not matched:
-                        risk = classify_risk(cmd_stripped)
+                        risk, reason = explain_risk(cmd_stripped)
                         needs_approval.append({
                             "command": cmd_stripped[:200],
                             "session": session_display_name(path),
                             "risk": risk,
+                            "reason": reason,
                             "subagent": subagent,
                         })
 
     return needs_approval
 
 
-def suggest_rules(commands: list[dict]) -> list[str]:
-    """Suggest allow rules for unmatched commands."""
+def suggest_rules(commands: list[dict]) -> list[tuple]:
+    """Suggest allow rules for unmatched commands: (rule, risk, reason), lowest risk first."""
     suggestions = {}
     for item in commands:
         cmd = item["command"]
-        first_word = cmd.split()[0] if cmd.split() else cmd
+        first_word = _first_word(cmd)
         # Handle env var prefixes like GIT_DIR=...
         if "=" in first_word and not first_word.startswith("-"):
             rule = f'Bash({first_word.split("=")[0]}=*)'
         else:
             rule = f'Bash({first_word}:*)'
         # Keep the highest risk level for each suggestion
-        if rule not in suggestions or RISK_ORDER[item["risk"]] > RISK_ORDER[suggestions[rule]]:
-            suggestions[rule] = item["risk"]
-    return sorted(suggestions.items(), key=lambda x: RISK_ORDER[x[1]])
+        if rule not in suggestions or RISK_ORDER[item["risk"]] > RISK_ORDER[suggestions[rule][0]]:
+            suggestions[rule] = (item["risk"], item["reason"])
+    return sorted(((rule, *found) for rule, found in suggestions.items()), key=lambda x: RISK_ORDER[x[1]])
 
 
 def main():
@@ -442,14 +529,14 @@ def main():
         # Only surface when LOW additions are worth pasting in. MEDIUM/HIGH
         # are intentionally gated, so they're not actionable background-fires.
         suggestions = suggest_rules(all_needs)
-        low_suggestions = [(r, k) for r, k in suggestions if k == "LOW"]
+        low_suggestions = [rule for rule, risk, _ in suggestions if risk == "LOW"]
         if low_suggestions:
             write_pending_summary({
                 "ts": now_iso,
                 "low_count": by_risk["LOW"],
                 "medium_count": by_risk["MEDIUM"],
                 "high_count": by_risk["HIGH"],
-                "low_suggestions": [r for r, _ in low_suggestions],
+                "low_suggestions": low_suggestions,
                 "summary": findings_summary,
             })
         # Always advance state on an auto-stop-hook run — even with no LOW
@@ -487,10 +574,10 @@ def main():
     suggestions = suggest_rules(all_needs)
     print(f"\nSUGGESTED ADDITIONS to ~/.claude/settings.json:")
     print(f"(sorted by risk -- add LOW freely, review MEDIUM, skip HIGH)\n")
-    for rule, risk in suggestions:
+    for rule, risk, reason in suggestions:
         label = RISK_LABELS[risk]
         advice = RISK_ADVICE[risk]
-        print(f'  [{label}] "{rule}",  -- {advice}')
+        print(f'  [{label}] "{rule}",  -- {advice} -- {reason}')
 
     if is_interactive:
         write_state({

@@ -27,7 +27,7 @@ Two paths:
 
 1. Run: `python3 audit-permissions.py` with any arguments the user provided. Default audits since `~/.claude/state/press1-check.json#last_run_ts` (bootstraps to last 3 days when state is missing, e.g. on a new machine).
 2. Display the output to the user exactly as printed (it includes color-coded risk levels).
-3. If LOW-risk suggestions appear, add them to `~/.claude/settings.json` (read-only commands are safe). Skip env-var-prefix suggestions like `Bash(WT=*)` -- they don't generalize because the actual command follows the assignment.
-4. Do NOT auto-add MEDIUM or HIGH risk commands without explicit approval.
+3. If LOW-risk suggestions appear, add them to `~/.claude/settings.json`. LOW means the program is on a short list of known read-only commands. Skip env-var-prefix suggestions like `Bash(WT=*)`: any command can follow the assignment.
+4. Do NOT auto-add MEDIUM or HIGH risk commands without explicit approval. The reason is next to each one. A command the script doesn't know is MEDIUM, never LOW. For `git` and `gh`, propose single subcommands (`Bash(git status:*)`), never the whole program.
 5. After editing `~/.claude/settings.json`, re-run the audit and report before/after counts so the user can see the coverage delta.
 6. Each successful interactive run updates the state file -- the next run is automatically scoped to "since now."

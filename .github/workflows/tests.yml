@@ -39,5 +39,8 @@ jobs:
       - name: Run press1-prevent-gate test suite
         run: python3 -m unittest tests.test_press1_prevent_gate -v
 
+      - name: Run press1-check test suite
+        run: python3 -m unittest tests.test_audit_permissions -v
+
       - name: Run shell_commands test suite
         run: python3 -m unittest tests.test_shell_commands -v
