@@ -2,7 +2,7 @@
 
 Audit which Bash commands triggered manual approval prompts ("press 1") in Claude Code sessions, and propose safe LOW-risk additions to your `~/.claude/settings.json` allow-list.
 
-> **Note:** this tool was previously the standalone repo `claude-code-press1-check` (archived 2026-05-08). It now lives here as one of three Session Hygiene tools in `claude-mechanisms-tools` v0.1. The script is unchanged.
+> **Note:** this tool was previously the standalone repo `claude-code-press1-check` (archived 2026-05-08). It now lives here as one of three Session Hygiene tools in `claude-mechanisms-tools` v0.1.
 
 ## Files
 
@@ -28,9 +28,11 @@ The script supports `--auto-stop-hook` mode for wiring as a Claude Code `Stop` h
 
 ## Risk classification
 
-- **HIGH** — destructive or hard to reverse. Keep gated; never auto-add.
-- **MEDIUM** — side effects. Review case-by-case.
-- **LOW** — read-only. Safe to allow-list automatically.
+- **HIGH**: runs any other program (shells, `python3`, `xargs`, `env`, `find`, `sed`, ...), or is destructive or hard to reverse. Keep gated; never auto-add.
+- **MEDIUM**: has side effects, or isn't known to the script. Review case by case.
+- **LOW**: on a short list of known read-only commands (`ls`, `cat`, `grep`, `wc` and similar). Safe to allow-list.
+
+Each suggestion says why it has its label. A rule covers the whole program with any option, so `git`, `gh`, `sort`, `diff` and `jq` are not LOW even when the command you ran was a read. Before v1.2.0 every command that matched no danger pattern was LOW, `bash` and `python3` included.
 
 The script never auto-adds MEDIUM or HIGH risk commands. LOW-risk additions are surfaced for confirmation.
 

@@ -1634,6 +1634,57 @@ class IsPrCreateCommandTests(unittest.TestCase):
         ))
 
 
+class PrePrCommandTests(unittest.TestCase):
+    """The command is read the way the shell reads it, not matched as words."""
+
+    def test_real_forms(self):
+        for command in ("gh pr new --title x", "/usr/local/bin/gh pr create -t x", "bash -c 'gh pr create -t x'",
+                        "git push\ngh pr create -t x", "(gh pr create -t x)", "U=$(gh pr create -t x)",
+                        "gh pr --repo o/r create -t x", "gh pr create -t x --body-file - <<'EOF'\nit's\nEOF"):
+            with self.subTest(command):
+                self.assertTrue(prg.is_pr_create_command(command))
+
+    def test_mentions(self):
+        for command in ("echo gh pr create", "grep -n 'gh pr create' f", "gh pr view 1 # gh pr create",
+                        "cat > f <<'EOF'\ngh pr create --title x\nEOF", 'gh pr comment 1 --body "run gh pr create"'):
+            with self.subTest(command):
+                self.assertFalse(prg.is_pr_create_command(command))
+
+    def test_head_in_a_title_is_not_the_branch(self):
+        self.assertIsNone(prg.parse_head_branch('gh pr create --title "explain --head foo"'))
+
+    def test_diff_is_read_where_the_command_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, repo = Path(tmp).resolve() / "home", Path(tmp).resolve() / "repo"
+            (home / ".claude" / "plans").mkdir(parents=True)
+            (home / ".claude" / "plans" / "p.md").write_text("# P\n\n## Files\n\n- **`b.py`** new\n- **`planned.py`** new\n")
+            repo.mkdir()
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+            for args in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "feat: x"],
+                         ["update-ref", "refs/remotes/origin/main", "main"], ["checkout", "-q", "-b", "feat/x"]):
+                subprocess.run(git + args, check=True)
+            (repo / "b.py").write_text("x = 1\n")
+            for command, denied in ((f"cd {repo} && gh pr create -t x", True),
+                                    (f"GIT_DIR={repo}/.git gh pr create -t x", True),
+                                    (f"echo 'cd {repo} && gh pr create -t x'", False)):
+                with self.subTest(command):
+                    r = subprocess.run([sys.executable, GATE_SCRIPT, "--mode=pre-pr"], cwd=str(home), text=True,
+                                       capture_output=True, env={**os.environ, "HOME": str(home)}, timeout=15,
+                                       input=json.dumps({"cwd": str(home), "tool_name": "Bash",
+                                                         "tool_input": {"command": command}}))
+                    self.assertEqual("planned.py -- not in diff" in r.stdout, denied, r.stdout + r.stderr)
+
+    def test_input_of_another_shape_is_ignored(self):
+        for text in ("[]", "null", "7", '"x"', "{bad", '{"tool_input": "gh pr create"}', '{"tool_input": null}',
+                     '{"tool_input": {"command": ["gh", "pr", "create"]}}', '{"cwd": 7, "tool_input": {"command": "ls"}}'):
+            with self.subTest(text):
+                r = subprocess.run([sys.executable, GATE_SCRIPT, "--mode=pre-pr"], input=text, capture_output=True,
+                                   text=True, timeout=15)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+                r = subprocess.run([sys.executable, GATE_SCRIPT], input=text, capture_output=True, text=True, timeout=15)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+
 class GetDiffFilesHeadRefTests(unittest.TestCase):
     """CC-174: get_diff_files honors an explicit head_ref over cwd HEAD.
 

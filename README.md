@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 ![Built for](https://img.shields.io/badge/Built%20for-Claude%20Code-orange.svg)
-![Version](https://img.shields.io/badge/version-v1.1.0-blue.svg)
+![Version](https://img.shields.io/badge/version-v1.2.0-blue.svg)
 ![Stability](https://img.shields.io/badge/stability-stable-brightgreen.svg)
 
 > Tools that implement the operating mechanisms in [`claude-mechanisms`](https://github.com/christophecapel/claude-mechanisms).
@@ -13,7 +13,7 @@ Mechanisms describe how the work should be done. Tools enforce it. Each tool her
 
 ## Stability commitment (v1.0.0)
 
-v1.0.0 marked the universal-applicability subset of the toolkit as **feature-complete and stable**. Five themes shipped (Session Hygiene, Plan Discipline, Detection & Audit, Memory Discipline, Atomic Git Workflow). The toolkit now spans **9 distinct tools, 254 tests** (v1.1.0 adds `press1-prevent-gate`).
+v1.0.0 marked the universal-applicability subset of the toolkit as **feature-complete and stable**. Five themes shipped (Session Hygiene, Plan Discipline, Detection & Audit, Memory Discipline, Atomic Git Workflow). The toolkit now spans **9 distinct tools, 313 tests**.
 
 **What stable means here:**
 
@@ -21,6 +21,8 @@ v1.0.0 marked the universal-applicability subset of the toolkit as **feature-com
 - Existing `tools.yaml` entries (id, file, mechanism_ids) WILL NOT break in v1.x
 - The cross-link contract with [`claude-mechanisms`](https://github.com/christophecapel/claude-mechanisms) (mechanism_id ↔ implementations path bidirectional) is permanent
 - Hook output format (deny/allow/warn/info JSON shapes) WILL NOT break in v1.x
+
+**The one exception is security.** When a tool approves, or calls safe, something it should not, the fix ships in v1.x even if the tool then approves less than before. The changelog says so at the top of the release, and names, paths and output formats still stay the same. v1.2.0 is the first such release.
 
 **What's still allowed:**
 
@@ -39,13 +41,23 @@ Breaking changes ship as v2.0 with a deprecation cycle, never as a silent v1.x u
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for how to propose new tools or extensions.
 
-## v1.1 — Permission friction (press1-prevent) (current)
+## v1.2: Hooks that read the command (current)
 
-The prevention companion to `/press1-check` (audit → prevent). Claude Code's permission matcher is deterministic prefix string-matching, so a command that leads with an inline env-var assignment — `WT=/path; git -C "$WT" add x` — prompts even when `git -C:*` is already allowlisted: the leading `WT=` token matches nothing and `$WT` can't be statically resolved. `press1-prevent-gate` neutralises the prefix mask and re-applies your existing allowlist. No new trust — it only auto-approves what you already allow, and `deny > ask > defer > allow` precedence means it can never bypass a deny rule or a deny-class gate.
+**Security release. Upgrade if you use `press1-prevent-gate` or `/press1-check`.** In v1.1.0 the first could approve a command or an option it had not checked, which then ran without a prompt. The second called rules such as `Bash(bash:*)` and `Bash(python3:*)` safe to add; if you added any on its advice, remove them.
+
+- **More prompts, on purpose.** `press1-prevent-gate` now approves reads only. Writes such as `git commit` or `gh pr create` go to Claude Code's normal prompt, even when your allowlist covers them. One limit: a repo's own git settings can start a program on a plain `git diff`, `git log -p` or `git status`. That comes with your allow rule for git, not with this hook.
+- **Fewer misses and false alarms.** `git-workflow-gate` and `plan-review-gate` used to match text. They now read the command the way the shell does, through a shared [`lib/shell_commands.py`](lib/shell_commands.py): `git -C <dir> commit`, `bash -c` and chains are checked, and a commit message that only mentions git is left alone.
+- **No names, paths, hook commands or output formats changed.** The approver covers less than it did, which is the point of the fix.
+
+To upgrade a clone: `git -C ~/.claude/plugins/claude-mechanisms-tools pull`. If you copied single files, see [`install.md`](install.md#upgrading-to-v12).
+
+## v1.1 — Permission friction (press1-prevent)
+
+The prevention companion to `/press1-check` (audit → prevent). Claude Code's permission matcher is deterministic prefix string-matching, so a command that leads with an inline env-var assignment — `WT=/path; git -C "$WT" status` — prompts even when `git -C:*` is already allowlisted: the leading `WT=` token matches nothing and `$WT` can't be statically resolved. `press1-prevent-gate` reads past the assignment and re-applies your existing allowlist, for reads only (since v1.2.0). No new trust: a command is approved only when it is a known read that one of your own rules already covers and the whole line can be read. `deny > ask > defer > allow` precedence means a deny rule or a deny-class gate still wins. v1.1.0 made the same promise and did not keep it for some quoted commands, which is what v1.2.0 fixes.
 
 | Tool | What it does | Implements mechanism(s) |
 |---|---|---|
-| [`press1-prevent-gate`](hooks/press1-prevent-gate.py) | PreToolUse hook on `Bash` — auto-approves a command when, after stripping a leading env-var-assignment prefix and splitting on `;`/`&&`/`\|`, every stage already matches a `Bash(...)` allow rule. Silent abstain on `$(`, pipe-to-non-allowlisted, redirection, unresolved verb, or parse failure | [#17](https://github.com/christophecapel/claude-mechanisms/blob/main/mechanisms/17-structural-checks-use-hooks.md), [#21](https://github.com/christophecapel/claude-mechanisms/blob/main/mechanisms/21-structural-intervention-beats-pattern-n-plus-1.md) |
+| [`press1-prevent-gate`](hooks/press1-prevent-gate.py) | PreToolUse hook on `Bash`: auto-approves a line of plain reads (variables in front, `;`, `&&` and `\|` included) when every command in it already matches a `Bash(...)` allow rule. No answer, so the normal prompt, for writes and for anything it can't read in full | [#17](https://github.com/christophecapel/claude-mechanisms/blob/main/mechanisms/17-structural-checks-use-hooks.md), [#21](https://github.com/christophecapel/claude-mechanisms/blob/main/mechanisms/21-structural-intervention-beats-pattern-n-plus-1.md) |
 
 ## v0.6 — Stale-branches digest
 
@@ -117,7 +129,7 @@ That gets you all the skills (`/check`, `/press1-check`, `/plan-archive`). For t
 git clone https://github.com/christophecapel/claude-mechanisms-tools.git
 ```
 
-Each tool is self-contained in its own subdirectory with a SKILL.md or script.
+Each tool has its own SKILL.md or script. `git-workflow-gate`, `plan-review-gate` and `/plan-archive` also need the [`lib/`](lib/) folder.
 
 **Option 3 — Copy individual tool**
 
@@ -144,7 +156,9 @@ Three solo repos for three tools is the N+1 anti-pattern (Mechanism [#21](https:
 | v0.5 | Atomic Git Workflow | `git-workflow-gate` (5 gates: cd-chain, pre-commit, post-commit, pre-push, post-push) |
 | v0.5.1 | Dirty-tree pre-checkout patch | `git-workflow-gate` Gate 3 (CC-178) |
 | v0.6 | Stale-branches digest | `git-workflow-gate` Gate 6 — SessionStart info-nag (CC-179) |
-| **v1.0.0** (current) | **Stability release** | Public-repo polish + stability commitment (CC-180) |
+| v1.0.0 | Stability release | Public-repo polish + stability commitment (CC-180) |
+| v1.1.0 | Permission friction | `press1-prevent-gate` |
+| **v1.2.0** (current) | **Hooks that read the command** | Security fixes for `press1-prevent-gate` (reads only) and `/press1-check` (only known reads are safe to add); shared command reader for `git-workflow-gate` and `plan-review-gate` |
 | v1.x | TBD — only if real failure modes surface | Backlog: `BLOCKED_REMOTES` env-var, `OWNER_PATTERN` env-var |
 
 Cadence: one post per release. No batching.

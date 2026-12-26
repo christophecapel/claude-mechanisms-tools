@@ -23,6 +23,13 @@ set -euo pipefail
 SETTINGS="${HOME}/.claude/settings.json"
 HOOK_PATH="$(cd "$(dirname "$0")" && pwd)/git-workflow-gate.py"
 
+LIB_PATH="$(cd "$(dirname "$0")/.." && pwd)/lib/shell_commands.py"
+
+if [[ ! -f "${LIB_PATH}" ]]; then
+    echo "ERROR: ${LIB_PATH} not found. git-workflow-gate needs the toolkit's lib/ folder beside hooks/." >&2
+    exit 1
+fi
+
 if [[ ! -f "${SETTINGS}" ]]; then
     mkdir -p "$(dirname "${SETTINGS}")"
     echo '{"hooks":{"PreToolUse":[]}}' > "${SETTINGS}"

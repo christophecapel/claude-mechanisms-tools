@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # 26.04 has no Python 3.9
     strategy:
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12"]
@@ -35,3 +35,12 @@ jobs:
 
       - name: Run git-workflow-gate test suite
         run: python3 -m unittest tests.test_git_workflow_gate -v
+
+      - name: Run press1-prevent-gate test suite
+        run: python3 -m unittest tests.test_press1_prevent_gate -v
+
+      - name: Run press1-check test suite
+        run: python3 -m unittest tests.test_audit_permissions -v
+
+      - name: Run shell_commands test suite
+        run: python3 -m unittest tests.test_shell_commands -v
