@@ -4,6 +4,11 @@
 Called by Claude Code hooks (PreToolUse, PostToolUse) on the Bash tool to
 enforce git workflow rules. Non-git commands exit immediately (fast path).
 
+The commands are found by `lib/shell_commands.py`, which reads the string the way the
+shell does: `git -C <dir> commit`, `/usr/bin/git commit`, `bash -c '...'` and a call on
+the next line are checked, each in the folder it acts on, and a commit message, a
+heredoc or a grep pattern that only mentions git is left alone.
+
 Gates:
   Gate 0  — `cd <dir> && git ...` chain detection (PreToolUse)
   Gate 1  — Pre-commit (branch-not-main, commit-msg format)
@@ -18,6 +23,7 @@ Configuration:
     (one type per line, # comments ignored)
 
 Fail-closed: any unhandled exception produces a deny response, never silently passes.
+Hook input that isn't the expected shape holds no command to check, so it is ignored.
 
 Exit codes:
   0 = always (Claude Code parses stdout JSON on exit 0)
@@ -40,9 +46,16 @@ checks that are myOS-specific.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+try:
+    from shell_commands import cd_then_git, git_calls
+except ImportError:  # this hook was copied without lib/; main() says so
+    cd_then_git = git_calls = None
 
 # --- Configuration ---
 
@@ -84,7 +97,7 @@ def run(cmd, cwd=None, timeout=SUBPROCESS_TIMEOUT):
         return subprocess.run(
             cmd, capture_output=True, text=True, cwd=cwd, timeout=timeout
         )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+    except (subprocess.TimeoutExpired, OSError, ValueError) as e:
         class FakeResult:
             stdout = ""
             stderr = str(e)
@@ -129,6 +142,14 @@ def deny(reason):
     sys.exit(0)
 
 
+_WARNINGS = []
+
+
+def warn_later(message):
+    """Keep a warning until every command in the call is checked: a later one may be denied."""
+    _WARNINGS.append(message)
+
+
 def warn(message):
     """Output warning via additionalContext (non-blocking)."""
     print(json.dumps({
@@ -159,53 +180,64 @@ def allow():
 # --- Parsers ---
 
 def detect_cd_git_chain(command_str):
-    """Detect `cd <dir> && git ...` (or `;`) chains.
+    """Detect a `cd <dir>` followed by a bare `git ...` in one command.
 
     Chained `cd` leaks shell state and has caused wrong-directory commits.
     Use `git -C <dir> ...` or the Bash tool's `cwd` parameter instead.
-    Returns the offending fragment if found, else None.
+    Returns a short form of the pair if found, else None.
     """
-    match = re.search(
-        r'\bcd\s+\S+(?:\s*(?:&&|;)\s*[^&;\n]+?)*?\s*(?:&&|;)\s*git\b(?!\s+-C)[^\n;]*',
-        command_str,
-    )
-    return match.group(0) if match else None
+    if not re.search(r"\b(?:cd|pushd)\b", command_str):
+        return None
+    return cd_then_git(command_str)
 
 
 def extract_git_commands(command_str):
-    """Extract git sub-commands from a potentially compound command string.
+    """The text of each git command in a shell command, without git's own options
+    (`git -C /repo commit` reads as `git commit`)."""
+    return [call.text for call in git_calls(command_str, os.getcwd())]
 
-    Splits on && and ; (not inside quotes), returns list of stripped sub-commands
-    that start with 'git '.
-    """
-    parts = re.split(r'\s*(?:&&|;)\s*', command_str)
-    git_cmds = []
-    for part in parts:
-        stripped = part.strip()
-        # Match 'git ...' at the start, ignoring env var prefixes like VAR=val
-        cleaned = re.sub(r'^(\w+=\S+\s+)*', '', stripped)
-        if re.match(r'^git\s', cleaned):
-            git_cmds.append(cleaned)
-    return git_cmds
+
+_HEREDOC_BODY_RE = re.compile(r"<<-?\s*[\\'\"]?(\w+)[^\n]*\n(.*)", re.DOTALL)
+
+
+def _heredoc_first_line(text):
+    """The first non-empty line of the first heredoc in `text`, or None."""
+    m = _HEREDOC_BODY_RE.search(text)
+    for line in m.group(2).split("\n") if m else []:
+        if line.strip() == m.group(1):
+            return None
+        if line.strip():
+            return line.strip()
+    return None
+
+
+def _split_words(git_cmd):
+    try:
+        return shlex.split(git_cmd)
+    except ValueError:  # quotes that don't balance
+        return git_cmd.split()
 
 
 def parse_commit_message(git_cmd):
-    """Extract the commit message from a git commit command string."""
-    # HEREDOC case: -m "$(cat <<'EOF'\n...\nEOF\n)"
-    if "<<" in git_cmd and ("EOF" in git_cmd or "eof" in git_cmd):
-        lines = git_cmd.split('\n')
-        for i, line in enumerate(lines):
-            if "<<" in line:
-                for j in range(i + 1, len(lines)):
-                    stripped = lines[j].strip()
-                    if stripped and stripped not in ("EOF", "eof", ")", '")'):
-                        return stripped
-        return None  # HEREDOC present but unparseable — skip validation
-    # Simple case: -m "message" or -m 'message'
-    match = re.search(r'''-m\s+["'](.+?)["']''', git_cmd)
-    if match:
-        return match.group(1)
-    return None
+    """The subject line given in a git commit command, or None when there is none to
+    read: no -m, a file, or a message the shell only fills in later."""
+    words = _split_words(git_cmd)
+    value = None
+    for i, word in enumerate(words):
+        if word == "--":
+            break
+        if word == "--message" or re.match(r"^-[a-zA-Z]*m$", word):
+            value = words[i + 1] if i + 1 < len(words) else None
+            break
+        attached = re.match(r"^(?:--message=|-a?m)(.+)", word, re.DOTALL)
+        if attached:
+            value = attached.group(1)
+            break
+    if not value or not value.strip():
+        return None
+    if value.lstrip().startswith(("$", "`")):  # "$(cat <<'EOF' ...)", or a variable
+        return _heredoc_first_line(value)
+    return value.strip().split("\n")[0].strip()
 
 
 def parse_push_remote(git_cmd):
@@ -250,26 +282,41 @@ def is_file_restore(git_cmd):
     return False
 
 
+def switches_to(call):
+    """The branch a `git checkout` or `git switch` leaves the folder on, when that is sure:
+    a new branch that doesn't exist yet, or an existing one. None otherwise."""
+    if is_file_restore(call.text):
+        return None
+    create = next((i for i, a in enumerate(call.args) if a in ("-b", "-B", "-c", "-C")), None)
+    if create is not None:
+        name = call.args[create + 1] if create + 1 < len(call.args) else None
+    else:
+        name = next((a for a in call.args if not a.startswith("-")), None)
+    if not name:
+        return None
+    exists = run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{name}"],
+                 cwd=str(call.folder)).returncode == 0
+    must_exist = create is None
+    if exists == must_exist or (create is not None and call.args[create] in ("-B", "-C")):
+        return name
+    return None
+
+
 # --- Gates ---
 
 def gate_pre_checkout(git_cmd, cwd):
-    """Gate 3: Pre-Checkout dirty-tree deny (slim subset).
+    """Gate 3: Pre-Checkout dirty-tree deny.
 
     Branch switching with modified or staged tracked files silently carries
-    those changes onto the target branch — proven destructive in 2026-04-28
-    incident (PR #450, ~1h edits across 7 files swept). myOS shipped this as
-    `warn()` originally and promoted to `deny()` after warn-only proved
-    insufficient under cognitive load (HWW #17).
+    those changes onto the target branch, and in-progress edits get swept along.
+    A warning was not enough to stop it, so this denies (mechanism #17).
 
     Skips (silent allow):
       - File-restoration forms (via `is_file_restore()`):
           git checkout -- <path> / git checkout <ref> -- <path> / git restore <path>
       - New-branch creation: `-c`/`-C` (git switch) / `-b`/`-B` (git checkout)
         — those legitimately move dirty work to a new branch
-      - Untracked-only working tree — untracked files don't travel on switch
-
-    Slim subset for v0.5.1: drops `RELATED_REPOS` cross-repo concurrency check
-    and `.claude-session-lock` concurrent-session protocol (myOS-specific).
+      - Untracked-only working tree: untracked files don't travel on switch
     """
     if is_file_restore(git_cmd):
         return
@@ -303,9 +350,10 @@ def gate_pre_checkout(git_cmd, cwd):
     )
 
 
-def gate_pre_commit(git_cmd, cwd):
-    """Gate 1: Pre-Commit checks (branch-not-main + commit-msg format)."""
-    branch = get_current_branch(cwd)
+def gate_pre_commit(git_cmd, cwd, branch=None):
+    """Gate 1: Pre-Commit checks (branch-not-main + commit-msg format). `branch` is set
+    when an earlier command in the same call switches to it. Denies, or returns."""
+    branch = branch or get_current_branch(cwd)
     repo_root = get_repo_root(cwd)
 
     # BLOCK: commit on main
@@ -316,8 +364,9 @@ def gate_pre_commit(git_cmd, cwd):
         )
 
     # WARN: amend
-    if "--amend" in git_cmd:
-        warn("Amending previous commit. Verify this is intentional and not destroying prior work.")
+    if "--amend" in _split_words(git_cmd):
+        warn_later("Amending previous commit. Verify this is intentional and not destroying prior work.")
+        return
 
     # BLOCK: commit message format
     allowed_types = get_allowed_commit_types(repo_root)
@@ -337,21 +386,19 @@ def gate_pre_commit(git_cmd, cwd):
                 f"Allowed types: {', '.join(sorted(allowed_types))}"
             )
 
-    allow()
 
-
-def gate_pre_push(git_cmd, cwd):
+def gate_pre_push(git_cmd, cwd, branch=None):
     """Gate 2: Pre-Push checks (rebase-required + frozen-branch + force-push warn).
-
-    Slim subset for v0.5: drops blocked-remotes, owner-pattern, spec-doc-pairing
-    (myOS-specific). Keeps the universally-applicable checks.
+    `branch` is set when an earlier command in the same call switches to it.
+    Denies, or returns.
     """
-    branch = get_current_branch(cwd)
+    branch = branch or get_current_branch(cwd)
     repo_root = get_repo_root(cwd)
 
     # WARN: force push
-    if "--force" in git_cmd or re.search(r'\s-\w*f', git_cmd):
-        warn("Force push detected. Verify this is intentional.")
+    if any(re.match(r"--force|-[a-zA-Z]*f", word) for word in _split_words(git_cmd)):
+        warn_later("Force push detected. Verify this is intentional.")
+        return
 
     # BLOCK: branch behind origin/main (needs rebase)
     run(["git", "fetch", "origin", "main"], cwd=repo_root, timeout=10)
@@ -368,7 +415,7 @@ def gate_pre_push(git_cmd, cwd):
             )
 
     # BLOCK: branch has a merged PR (pushing to dead branch — frozen scope)
-    if branch not in ("main", "master"):
+    if branch and branch not in ("main", "master"):
         result = run(
             ["gh", "pr", "list", "--head", branch, "--state", "merged", "--json", "url"],
             cwd=repo_root,
@@ -380,8 +427,6 @@ def gate_pre_push(git_cmd, cwd):
                 f"git checkout -b <new-branch>`"
             )
 
-    allow()
-
 
 def gate_post_commit(git_cmd, cwd):
     """Gate 1b: Post-Commit informational reminder.
@@ -389,7 +434,7 @@ def gate_post_commit(git_cmd, cwd):
     After a successful git commit, checks if the branch has unpushed commits
     and reminds to push + create PR. Excludes --amend commits.
     """
-    if "--amend" in git_cmd:
+    if "--amend" in _split_words(git_cmd):
         return
 
     repo_root = get_repo_root(cwd)
@@ -519,31 +564,79 @@ def gate_post_push(git_cmd, cwd):
 
 # --- Main dispatch ---
 
+def check_git_calls(calls):
+    """Pre-check every git command of one Bash call, each in the folder it acts on.
+
+    Nothing has run yet, so what an earlier command in the call will change (the branch,
+    uncommitted files) is carried along instead of read from the repo."""
+    switched, saved = {}, set()  # by folder: the branch switched to; commit or stash ran
+    for call in calls:
+        gated = call.sub in ("commit", "push") or (
+            call.sub in ("checkout", "switch") and not is_file_restore(call.text))
+        if call.folder is None:
+            if gated:
+                deny(
+                    f"The folder of this `git {call.sub}` comes from a variable or a command "
+                    f"this gate can't read, so its checks can't run. Write the folder out: "
+                    f"`git -C /full/path {call.sub} ...`."
+                )
+            continue
+        folder = str(call.folder)
+        if call.sub == "commit":
+            gate_pre_commit(call.text, folder, switched.get(folder))
+            saved.add(folder)
+        elif call.sub == "stash" and (call.args[:1] or ["push"])[0] in ("push", "save", "-m", "-u"):
+            saved.add(folder)
+        elif call.sub == "push":
+            gate_pre_push(call.text, folder, switched.get(folder))
+        elif gated:
+            if folder not in saved:
+                gate_pre_checkout(call.text, folder)
+            switched[folder] = switches_to(call) or switched.get(folder)
+    if _WARNINGS:
+        warn("\n".join(_WARNINGS))
+
+
+def read_input():
+    """The hook input as a dict; {} for anything else (`[]`, `null`, broken JSON)."""
+    try:
+        hook_input = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return {}
+    return hook_input if isinstance(hook_input, dict) else {}
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    hook_input = read_input()
 
-    try:
-        stdin_data = sys.stdin.read()
-        hook_input = json.loads(stdin_data) if stdin_data.strip() else {}
-    except json.JSONDecodeError:
-        hook_input = {}
+    cwd = hook_input.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        cwd = os.getcwd()
 
-    cwd = hook_input.get("cwd", os.getcwd())
-
-    # SessionStart mode has no tool_name — handle before the Bash check
+    # SessionStart mode has no tool_name, so handle it before the Bash check
     if mode == "--session-start":
         gate_session_start_stale_branches(cwd)
         allow()
 
-    tool_name = hook_input.get("tool_name") or hook_input.get("toolName", "")
-    tool_input = hook_input.get("tool_input") or hook_input.get("toolInput", {})
-
     # PreToolUse and PostToolUse: only care about Bash tool
-    if tool_name != "Bash":
+    if (hook_input.get("tool_name") or hook_input.get("toolName", "")) != "Bash":
         allow()
 
-    command = tool_input.get("command", "")
-    if not command:
+    tool_input = hook_input.get("tool_input") or hook_input.get("toolInput", {})
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+
+    # Fast path: no git command can be in this string
+    if not isinstance(command, str) or "git" not in command:
+        allow()
+
+    if git_calls is None:
+        if mode == "--pre-tool-use":
+            deny(
+                "git-workflow-gate can't check this command: lib/shell_commands.py is missing. "
+                "Copy it from claude-mechanisms-tools to the lib/ folder beside hooks/, or into "
+                "the same folder as this hook."
+            )
         allow()
 
     # Gate 0: BLOCK `cd <dir> && git ...` chains (PreToolUse only)
@@ -556,32 +649,18 @@ def main():
                 f"instead. Chained `cd` leaks shell state and has caused "
                 f"wrong-directory commits."
             )
-
-    # Fast path: no git commands in this command string
-    git_cmds = extract_git_commands(command)
-    if not git_cmds:
-        allow()
-
-    if mode == "--pre-tool-use":
-        for git_cmd in git_cmds:
-            if re.match(r'^git\s+commit\b', git_cmd):
-                gate_pre_commit(git_cmd, cwd)  # exits on deny/allow
-            elif re.match(r'^git\s+push\b', git_cmd):
-                gate_pre_push(git_cmd, cwd)
-            elif re.match(r'^git\s+(checkout|switch|restore)\b', git_cmd):
-                gate_pre_checkout(git_cmd, cwd)
-        allow()
+        check_git_calls(git_calls(command, cwd))  # denies or warns (exits), or returns
 
     elif mode == "--post-tool-use":
-        for git_cmd in git_cmds:
-            if re.match(r'^git\s+commit\b', git_cmd):
-                gate_post_commit(git_cmd, cwd)
-            elif re.match(r'^git\s+push\b', git_cmd):
-                gate_post_push(git_cmd, cwd)
-        allow()
+        for call in git_calls(command, cwd):
+            if call.folder is None:
+                continue
+            if call.sub == "commit":
+                gate_post_commit(call.text, str(call.folder))
+            elif call.sub == "push":
+                gate_post_push(call.text, str(call.folder))
 
-    else:
-        allow()
+    allow()
 
 
 if __name__ == "__main__":

@@ -3,10 +3,9 @@
 #
 # Adds an entry to ~/.claude/settings.json under hooks.PreToolUse that runs
 # press1-prevent-gate.py on Bash tool calls. The hook auto-approves a command
-# (permissionDecision: "allow") only when, after neutralising a leading env-var
-# assignment prefix and splitting on ;/&&/|, EVERY stage already matches a
-# Bash(...) rule in your settings allowlist. No new trust; silent abstain on any
-# uncertainty (falls through to the normal prompt).
+# (permissionDecision: "allow") only when it can read the whole line, every command
+# in it is a known read, and each one already matches a Bash(...) rule in your
+# settings allowlist. Writes and anything it can't read get the normal prompt.
 #
 # Re-runs are safe — checks for an existing entry pointing at the script before
 # adding. If found, exits without changes.
@@ -60,6 +59,6 @@ echo "OK: press1-prevent-gate added to ${SETTINGS}."
 echo "    matcher: ${MATCHER} (PreToolUse)"
 echo "    command: python3 ${HOOK_PATH}"
 echo
-echo "Next session start picks it up automatically. The hook is silent on pass —"
-echo "it only emits when it can safely auto-approve a command your allowlist"
-echo "already covers but a leading env-var-assignment prefix was hiding."
+echo "Next session start picks it up automatically. The hook is silent unless it"
+echo "approves: a line of plain reads your allowlist already covers, but that a"
+echo "variable in front or a chain was hiding. Writes still get the normal prompt."

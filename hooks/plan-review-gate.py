@@ -7,6 +7,10 @@ before approval -- required sections, code-vs-docs detection, keyword checks.
 Phase 2 (PreToolUse on Bash/gh pr create): Compares plan's ## Files section
 against actual git diff to catch execution gaps.
 
+The Phase 2 command is found by `lib/shell_commands.py`, which reads it the way the
+shell does: `cd <dir> && gh pr create`, `/path/gh pr new`, `bash -c '...'` and a call on
+the next line count; a commit message, a heredoc or a grep pattern doesn't.
+
 Fail-open: any unhandled exception allows with a SKIPPED warning.
 Always-visible: emits a summary line on both pass and fail.
 """
@@ -14,7 +18,6 @@ Always-visible: emits a summary line on both pass and fail.
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +29,11 @@ from plan_files_lib import (  # noqa: E402
     find_best_plan_for_diff,
     normalize_to_repo_relative,
 )
+
+try:
+    from shell_commands import pr_calls  # noqa: E402
+except ImportError:  # this hook was copied without lib/shell_commands.py; main() says so
+    pr_calls = None
 
 # Required sections for Phase 1 (heading pattern, label)
 REQUIRED_SECTIONS = [
@@ -280,56 +288,30 @@ def phase1_check(plan_text):
     return passed, missing, advisories
 
 
-def parse_head_branch(command):
-    """Extract the value of --head / -H / --head=<branch> from a gh command.
+def pr_command(command, cwd="."):
+    """The first `gh pr create` or `gh pr edit` the Bash command really runs, else None.
 
-    `gh pr create --head <branch>` (and the short form `-H <branch>`, plus the
-    `--head=<branch>` equals form) explicitly names the branch the PR is being
-    created for. When present, the gate must compute its diff against that
-    branch, not against HEAD-of-cwd — those can disagree when the gate runs
-    from a worktree or main checkout that is on a different branch than the
-    one being PR'd. CC-174.
-
-    Returns the branch name, or None if not specified.
+    Matching the words in the raw string fired on commit messages and PR bodies that
+    mention them (CC-175), and missed the command inside `bash -c` or after a heredoc.
     """
-    if not command:
-        return None
-    eq_match = re.search(r"--head=(\S+)", command)
-    if eq_match:
-        return eq_match.group(1)
-    space_match = re.search(r"(?:--head|-H)\s+(\S+)", command)
-    if space_match:
-        return space_match.group(1)
-    return None
+    calls = pr_calls(command or "", cwd)
+    return next((call for call in calls if call.action in ("create", "edit")), None)
+
+
+def parse_head_branch(command):
+    """The branch a `gh pr create` names with --head or -H, or None. CC-174.
+
+    When present, the gate must compute its diff against that branch, not against
+    HEAD-of-cwd: those can disagree when the gate runs from a worktree or main
+    checkout that is on a different branch than the one being PR'd.
+    """
+    call = pr_command(command)
+    return call.head if call else None
 
 
 def is_pr_create_command(command):
-    """Return True iff the Bash command actually invokes `gh pr create` or `gh pr edit`.
-
-    Substring match against the raw command string falsely fires on commit
-    messages and PR bodies that mention the trigger phrases as text.
-    Token-aware match only fires when the command actually invokes the gh
-    subcommand. CC-175.
-
-    Tokenizes with shlex; quoted strings (HEREDOC bodies, --body=... args)
-    become single opaque tokens that cannot match the (`gh`,`pr`,`create`)
-    triple. Walks every position so prefixes (env vars, &&-chains,
-    `;`-separated commands, leading `cd ...`) don't break detection.
-
-    Falls back to the legacy substring check on shlex parse error
-    (unbalanced quotes etc.) — preserves prior behaviour for malformed
-    input rather than failing closed.
-    """
-    if not command:
-        return False
-    try:
-        tokens = shlex.split(command, comments=False, posix=True)
-    except ValueError:
-        return "gh pr create" in command or "gh pr edit" in command
-    for i in range(len(tokens) - 2):
-        if tokens[i] == "gh" and tokens[i + 1] == "pr" and tokens[i + 2] in ("create", "edit"):
-            return True
-    return False
+    """Return True iff the Bash command actually runs `gh pr create` or `gh pr edit`."""
+    return pr_command(command) is not None
 
 
 def get_diff_files(cwd, head_ref=None):
@@ -566,23 +548,35 @@ def main():
         mode = "phase2"
 
     try:
-        stdin_data = sys.stdin.read()
-        hook_input = json.loads(stdin_data) if stdin_data.strip() else {}
-    except (json.JSONDecodeError, Exception) as e:
+        hook_input = json.loads(sys.stdin.read() or "{}")
+    except ValueError as e:
         if mode == "phase1":
             info(f"PLAN REVIEW GATE: SKIPPED (stdin parse error: {e})")
         # Phase 2: allow silently for non-pr commands
         allow()
+    if not isinstance(hook_input, dict):  # `[]`, `null`: Phase 1 only needs the plan file
+        hook_input = {}
 
-    tool_name = hook_input.get("tool_name") or hook_input.get("toolName", "")
     tool_input = hook_input.get("tool_input") or hook_input.get("toolInput", {})
-    cwd = hook_input.get("cwd", os.getcwd())
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    cwd = hook_input.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        cwd = os.getcwd()
 
     if mode == "phase2":
-        # CC-175: token-aware match. Substring match falsely fired on commit
-        # messages and PR bodies that referenced the trigger phrases as text.
-        if not is_pr_create_command(tool_input.get("command", "")):
+        # Fast path: no pull request command can be in this string
+        if not isinstance(command, str) or not re.search(r"\bgh\b", command):
             allow()
+        if pr_calls is None:
+            if re.search(r"\bpr\b", command):
+                info("PRE-PR AUDIT: SKIPPED (lib/shell_commands.py is missing. Copy it from "
+                     "claude-mechanisms-tools to the lib/ folder beside hooks/.)")
+            allow()
+        call = pr_command(command, cwd)
+        if call is None:
+            allow()
+        if call.folder is not None and call.folder.is_dir():
+            cwd = str(call.folder)
 
     if mode == "phase1":
         plan_file = find_plan_file()
@@ -612,9 +606,7 @@ def main():
         # Code sessions have written plans to ~/.claude/plans/.
         # CC-174: parse --head from the gh command so the diff reflects the
         # branch being PR'd, not whatever HEAD happens to be in cwd.
-        command = tool_input.get("command", "")
-        head_ref = parse_head_branch(command)
-        diff_files, skip_reason = get_diff_files(cwd, head_ref=head_ref)
+        diff_files, skip_reason = get_diff_files(cwd, head_ref=call.head)
         if skip_reason:
             info(f"PRE-PR AUDIT: SKIPPED ({skip_reason})")
             allow()

@@ -577,5 +577,115 @@ class TestMainDispatch(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
 
 
+# =========================================================================
+# The commands as people really write them
+# =========================================================================
+
+class TestRealForms(unittest.TestCase):
+    """The gates used to match words, so other ways to write a command slipped past and
+    text that only mentions one was refused."""
+
+    def setUp(self):
+        import shutil
+        self.main, self.feat = make_tmp_repo(), make_tmp_repo()
+        for folder in (self.main, self.feat):
+            self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        subprocess.run(["git", "checkout", "-q", "-b", "feat/x"], cwd=self.feat, check=True)
+
+    def ask(self, command, cwd, mode="--pre-tool-use"):
+        out, _, code = run_gate(mode, {"cwd": cwd, "tool_name": "Bash", "tool_input": {"command": command}}, cwd=cwd)
+        self.assertEqual(code, 0)
+        return parse(out)
+
+    def assertDenied(self, command, cwd, words):
+        out = self.ask(command, cwd)
+        self.assertEqual(decision(out), "deny", command)
+        self.assertIn(words, reason(out), command)
+
+    def test_commit_on_main_in_another_folder(self):
+        m = self.main
+        for command in (f'git -C {m} commit -m "feat: x"', f'W={m}; git -C "$W" commit -m "feat: x"',
+                        f'GIT_DIR={m}/.git git commit -m "feat: x"'):
+            with self.subTest(command):
+                self.assertDenied(command, self.feat, "Cannot commit to main")
+        self.assertIsNone(self.ask(f'git -C {self.feat} commit -m "feat: x"', self.main))
+
+    def test_commit_on_main_written_another_way(self):
+        for command in ('/usr/bin/git commit -m "feat: x"', 'A=1 B="x y" git commit -m "feat: x"',
+                        "bash -c 'git commit -m \"feat: x\"'", 'git add .\ngit commit -m "feat: x"',
+                        'git add . || true; git commit -m "feat: x"', '(git commit -m "feat: x")'):
+            with self.subTest(command):
+                self.assertDenied(command, self.main, "Cannot commit to main")
+
+    def test_message_forms(self):
+        for command in ('git commit -am "did stuff"', 'git commit --message="did stuff"', 'git commit -m"did stuff"',
+                        "git commit -F - <<'EOF'\ndid stuff\nEOF", 'M="did stuff"; git commit -m "$M"'):
+            with self.subTest(command):
+                self.assertDenied(command, self.feat, "format invalid")
+
+    def test_text_that_mentions_git_is_left_alone(self):
+        for command in ('echo "never cd x && git push"', "grep -rn 'x; git commit -m y' .",
+                        "cat > f <<'EOF'\nnever cd x && git push\nEOF", "ls # ; git commit -m x",
+                        "python3 - <<'EOF'\nx = 1\ngit push\nEOF"):
+            with self.subTest(command):
+                self.assertIsNone(self.ask(command, self.main))
+                self.assertIsNone(self.ask(command, self.main, "--post-tool-use"))
+        for message in ("docs: never cd /x && git push -f", "docs: explain --amend; git commit -m x"):
+            with self.subTest(message):
+                self.assertIsNone(self.ask(f"git commit -m '{message}'", self.feat))
+
+    def test_every_command_of_a_chain_is_checked(self):
+        self.assertDenied('git commit -m "feat: x" && git commit -m "did stuff"', self.feat, "format invalid")
+        out = self.ask('git commit -m "feat: x" && git push --force', self.feat)
+        self.assertIn("Force push", context(out))
+
+    def test_branch_switched_to_in_the_same_call(self):
+        self.assertIsNone(self.ask('git checkout -b feat/new && git commit -m "feat: x"', self.main))
+        self.assertDenied('git checkout main && git commit -m "feat: x"', self.feat, "Cannot commit to main")
+        # neither of these leaves main
+        self.assertDenied('git checkout README.md; git commit -m "feat: x"', self.main, "Cannot commit to main")
+        self.assertDenied('git checkout -b main; git commit -m "feat: x"', self.main, "Cannot commit to main")
+
+    def test_stash_then_switch(self):
+        Path(self.feat, "README.md").write_text("modified\n")
+        self.assertIsNone(self.ask("git stash && git checkout main", self.feat))
+        self.assertDenied("git stash list; git checkout main", self.feat, "Uncommitted changes")
+        self.assertDenied(f"git -C {self.feat} switch main", self.main, "Uncommitted changes")
+
+    def test_unreadable_folder(self):
+        self.assertDenied('git -C "$NOT_SET_ANYWHERE" commit -m "feat: x"', self.feat, "Write the folder out")
+        self.assertIsNone(self.ask('git -C "$NOT_SET_ANYWHERE" status', self.feat))
+
+    def test_post_commit_in_another_folder(self):
+        out = self.ask(f'git -C {self.feat} commit -m "feat: x"', self.main, "--post-tool-use")
+        self.assertIn("Unpushed commits on 'feat/x'", context(out))
+
+
+class TestInputShape(unittest.TestCase):
+    def test_input_of_another_shape_is_ignored(self):
+        for text in ("[]", "null", "7", '"x"', "{bad", '{"tool_name": "Bash", "tool_input": "git push"}',
+                     '{"tool_name": "Bash", "tool_input": null}', '{"tool_name": "Bash", "tool_input": ["git push"]}',
+                     '{"tool_name": "Bash", "tool_input": {"command": ["git", "push"]}}',
+                     '{"tool_name": "Bash", "cwd": 7, "tool_input": {"command": "git status"}}'):
+            for mode in ("--pre-tool-use", "--post-tool-use", "--session-start"):
+                with self.subTest(text, mode=mode), tempfile.TemporaryDirectory() as folder:
+                    r = subprocess.run([sys.executable, str(GATE_SCRIPT), mode], input=text, capture_output=True,
+                                       text=True, timeout=15, cwd=folder)
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_copied_without_lib_says_what_is_missing(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as folder:
+            gate = shutil.copy(GATE_SCRIPT, folder)
+            for command, denied in (("git status", True), ("ls", False)):
+                r = subprocess.run([sys.executable, gate, "--pre-tool-use"], capture_output=True, text=True, timeout=15,
+                                   input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}))
+                self.assertEqual("lib/shell_commands.py is missing" in r.stdout, denied, command)
+            shutil.copy(REPO_ROOT / "lib" / "shell_commands.py", folder)  # beside the hook works too
+            r = subprocess.run([sys.executable, gate, "--pre-tool-use"], capture_output=True, text=True, timeout=15,
+                               input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status"}}))
+            self.assertEqual(r.stdout, "")
+
+
 if __name__ == "__main__":
     unittest.main()
