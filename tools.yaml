@@ -11,9 +11,9 @@
 # v0.1.1 will add `cross_manifest_id_match` strategy to repo-pair-drift-gate.py.
 
 version: 1
-updated: 2026-05-10
+updated: 2026-12-26
 mechanisms_source: github.com/christophecapel/claude-mechanisms
-release: v1.0.0
+release: v1.2.0
 
 tools:
   - id: check
@@ -46,7 +46,7 @@ tools:
     description: "Surface LOW-risk Bash commands that should be allow-listed. State-tracked to avoid re-surfacing already-reviewed commands. Absorbs the previously standalone claude-code-press1-check repo (archived 2026-05-08)."
 
   - id: press1-prevent-gate
-    name: "press1-prevent-gate — auto-approve allowlisted commands masked by an env-var prefix"
+    name: "press1-prevent-gate — auto-approve allowlisted reads masked by an env-var prefix"
     file: hooks/press1-prevent-gate.py
     install_script: hooks/install-press1-prevent-gate.sh
     kind: hook
@@ -54,7 +54,7 @@ tools:
     hook_matcher: "Bash"
     introduced: v1.1.0
     mechanism_ids: [17, 21]
-    description: "The prevention companion to /press1-check (audit -> prevent). PreToolUse hook on Bash. Emits permissionDecision:allow when, after stripping a leading env-var-assignment prefix (WT=...; git -C \"$WT\" ...) and splitting on ;/&&/|, EVERY stage already matches a Bash(...) rule in the user's settings allowlist. Closes the gap where Claude Code's deterministic prefix matcher prompts on a command it would otherwise allow but for the leading assignment masking it. No new trust: re-applies only existing allow rules; deny>ask>defer>allow precedence means it can never bypass a deny rule or deny-class gate. Silent abstain on any uncertainty (command substitution, pipe-to-non-allowlisted, redirection, unresolved verb, parse failure)."
+    description: "The prevention companion to /press1-check (audit -> prevent). PreToolUse hook on Bash. Emits permissionDecision:allow only for a line it can read in full, where every command is a known read with known options and already matches a Bash(...) rule in the user's settings allowlist. Closes the gap where Claude Code's prefix matcher prompts on a read it would otherwise allow but for a leading assignment (WT=...; git -C \"$WT\" status) or a chain. Reads only since v1.2.0: writes, redirections, command substitution and anything it can't read get no answer, so the normal prompt. No new trust: re-applies only existing allow rules, and deny>ask>defer>allow precedence means a deny rule or deny-class gate still wins."
 
   - id: plan-review-gate
     name: "plan-review-gate — Phase 1 ExitPlanMode + Phase 2 PR diff audit"
@@ -65,7 +65,7 @@ tools:
     hook_matcher: "ExitPlanMode|Bash"
     introduced: v0.2.0
     mechanism_ids: [14, 16, 17]
-    description: "Two-phase plan discipline gate. Phase 1 blocks ExitPlanMode if the plan is missing required sections (Context, Implementation, Tests, Verification, Pre-flight, Files). Phase 2 blocks `gh pr create` if the PR diff is missing files the plan claimed it would touch. Hardened in CC-174 (head-branch-aware diff resolution) and CC-175 (token-aware command matcher via shlex)."
+    description: "Two-phase plan discipline gate. Phase 1 blocks ExitPlanMode if the plan is missing required sections (Context, Implementation, Tests, Verification, Pre-flight, Files). Phase 2 blocks `gh pr create` if the PR diff is missing files the plan claimed it would touch. Hardened in CC-174 (head-branch-aware diff resolution) and CC-175 (a pull request command is recognised, not its mention). Since v1.2.0 the command is read by lib/shell_commands.py, shared with git-workflow-gate."
 
   - id: plan-archive
     name: "/plan-archive — link plan-mode files to merged PRs"
@@ -105,4 +105,4 @@ tools:
     hook_matcher: "Bash"
     introduced: v0.5.0
     mechanism_ids: [1, 11, 17]
-    description: "Seven gates wired as PreToolUse+PostToolUse on Bash + SessionStart. Gate 0 (cd-chain) blocks chained-cd-then-git shell-state-leak pattern. Gate 1 (pre-commit) blocks commits to main + commit-msg format violations. Gate 1b (post-commit) info-nags unpushed commits. Gate 2 (pre-push) blocks pushing while behind origin/main + frozen-branch (merged PR), warns on force-push. Gate 3 (pre-checkout, v0.5.1) denies branch switch with dirty tracked-file changes; skips file-restore forms (`git checkout -- <path>`, `git restore`) and new-branch creation (`-b`/`-c`). Gate 5 (post-push) info-nags missing PR. Gate 6 (session-start, v0.6.0) info-nags merged feature branches awaiting `git branch -d` cleanup; capped at 20 candidates, validates merged-PR via `gh pr list`. Per-repo `.commit-types` file at repo root extends ALLOWED_COMMIT_TYPES. Slim subset of the full myOS gate; drops blocked-remotes / owner-pattern / spec-doc-pairing / changelog / session-learnings / memory-index / SessionEnd / RELATED_REPOS-cross-repo / concurrent-session-lock / Linear / daily-plan / bot-issues / repo-pair-drift digests (myOS-specific)."
+    description: "Seven gates wired as PreToolUse+PostToolUse on Bash + SessionStart. Gate 0 (cd-chain) blocks chained-cd-then-git shell-state-leak pattern. Gate 1 (pre-commit) blocks commits to main + commit-msg format violations. Gate 1b (post-commit) info-nags unpushed commits. Gate 2 (pre-push) blocks pushing while behind origin/main + frozen-branch (merged PR), warns on force-push. Gate 3 (pre-checkout, v0.5.1) denies branch switch with dirty tracked-file changes; skips file-restore forms (`git checkout -- <path>`, `git restore`) and new-branch creation (`-b`/`-c`). Gate 5 (post-push) info-nags missing PR. Gate 6 (session-start, v0.6.0) info-nags merged feature branches awaiting `git branch -d` cleanup; capped at 20 candidates, validates merged-PR via `gh pr list`. Since v1.2.0 commands are read by lib/shell_commands.py (`git -C`, `bash -c`, chains; text that only mentions git is left alone), each checked in the folder it acts on. Per-repo `.commit-types` file at repo root extends ALLOWED_COMMIT_TYPES. Slim subset of the full myOS gate; drops blocked-remotes / owner-pattern / spec-doc-pairing / changelog / session-learnings / memory-index / SessionEnd / RELATED_REPOS-cross-repo / concurrent-session-lock / Linear / daily-plan / bot-issues / repo-pair-drift digests (myOS-specific)."

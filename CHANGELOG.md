@@ -4,6 +4,43 @@ All notable changes to `claude-mechanisms-tools` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.2.0] - 2026-12-26 - Security: hooks that read the command
+
+**Upgrade if you use `press1-prevent-gate`.** Before this version it could be made to approve a command it had not checked.
+
+9 distinct tools, 287 tests.
+
+### Security
+
+- **`press1-prevent-gate` could approve a hidden second command.** It split the command loosely and trusted the pieces, so quoting could hide a second command from the check, and that command then ran without a prompt. It could also approve a `gh api` call to a host other than GitHub. Affected: v1.1.0. Not affected: anyone who never installed this hook. `deny` rules kept working throughout.
+
+### Changed
+
+- **You will see more prompts from `press1-prevent-gate`. This is on purpose.** It now approves reads only (`git status`, `git log`, `ls`, `grep`, `gh pr view` and similar). `git add`, `git commit`, `git push`, `gh pr create` and every other write go to Claude Code's normal prompt, even when your allowlist covers them. Why: an approver that skips the prompt has to be right every time, and a mistake about a read costs far less than a mistake about a write.
+  - It approves a line only when it can read all of it, every command in it is a known read with known options, and each one matches a rule you already have. Anything else gets no answer from the hook, so the normal prompt appears.
+  - Git in another folder (`cd <dir> && git status`, `GIT_DIR=...`) also needs a rule that allows git in any folder: `Bash(git -C:*)` or `Bash(git:*)`.
+- **`git-workflow-gate` sees the commands it used to miss.** `git -C <dir> commit`, `/usr/bin/git push`, `bash -c '...'`, variables in front, chains and new lines are checked, each in the folder the command acts on. Every command in a chain is checked, not only the first commit or push. The seven gates are the same.
+  - When the folder comes from something the gate can't read (`git -C "$(some command)" commit`), the commit, push or branch switch is denied, and the message asks for the folder to be written out.
+- **`git-workflow-gate` leaves text alone.** Commit messages, heredocs, quoted text and grep patterns that only mention git no longer set it off.
+- **`plan-review-gate`** finds `gh pr create` the same way in pre-PR mode, and compares the plan with the diff of the folder the command runs in.
+
+### Added
+
+- **`lib/shell_commands.py`**: the shared reader both gates use. Stdlib only.
+- **`tests/test_shell_commands.py`**, and a fuzz test for `press1-prevent-gate` that runs every command the hook approves in bash and zsh and fails if a hidden one runs. CI now runs both suites; the `press1-prevent-gate` suite was missing from CI before.
+
+### Fixed
+
+- Hook input of an unexpected shape (`[]`, `null`, a string where an object belongs) no longer crashes `press1-prevent-gate`, `git-workflow-gate` or `plan-review-gate`.
+
+### How to upgrade
+
+- **Cloned the repo:** `git -C ~/.claude/plugins/claude-mechanisms-tools pull`. The hook paths are the same, so there is no installer to run again.
+- **Copied single files:** copy the hook again. `git-workflow-gate.py` and `plan-review-gate.py` now also need `lib/shell_commands.py`, in a `lib/` folder beside `hooks/` or in the same folder as the hook. If it is missing, the hook says so.
+- **Can't upgrade now:** remove the `press1-prevent-gate.py` entry from `~/.claude/settings.json`. You get the normal prompts back.
+
+Tool names, install paths, hook commands and output formats are unchanged. Implements mechanism [#17](https://github.com/christophecapel/claude-mechanisms/blob/main/mechanisms/17-structural-checks-use-hooks.md) (structural checks use hooks).
+
 ## [v1.1.0] — 2026-06-13 — Permission friction: press1-prevent-gate
 
 The prevention companion to `/press1-check` (audit → prevent). 9 distinct tools, 254 tests.

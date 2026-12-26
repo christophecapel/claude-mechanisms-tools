@@ -15,6 +15,7 @@ Skills (`/check`, `/press1-check`, `/plan-archive`, `/error-audit`) auto-discove
 ~/.claude/plugins/claude-mechanisms-tools/hooks/install-plan-review-gate.sh           # plan-review-gate Phase 1 + Phase 2 (v0.2)
 ~/.claude/plugins/claude-mechanisms-tools/hooks/install-feedback-memory-gate.sh       # feedback-memory-gate (v0.4)
 ~/.claude/plugins/claude-mechanisms-tools/hooks/install-git-workflow-gate.sh          # git-workflow-gate 7 gates (v0.5 + Gate 3 in v0.5.1 + Gate 6 in v0.6.0)
+~/.claude/plugins/claude-mechanisms-tools/hooks/install-press1-prevent-gate.sh        # press1-prevent-gate (v1.1, reads only since v1.2)
 ```
 
 All install scripts idempotently add their hook matchers to `~/.claude/settings.json`. Re-runs are safe.
@@ -25,7 +26,7 @@ All install scripts idempotently add their hook matchers to `~/.claude/settings.
 git clone https://github.com/christophecapel/claude-mechanisms-tools.git
 ```
 
-Each tool is self-contained in its own subdirectory. Symlink or copy whatever you want into `~/.claude/skills/` or `~/.claude/commands/`.
+Symlink or copy whatever you want into `~/.claude/skills/` or `~/.claude/commands/`. Three tools share code in [`lib/`](lib/): keep that folder beside `hooks/` and `skills/`, or wire the hooks from the clone.
 
 ## Option 3: Copy individual tool
 
@@ -35,9 +36,20 @@ Browse [`skills/`](skills/) or [`hooks/`](hooks/), open the file you want, and c
 - `skills/press1-check/SKILL.md` → `~/.claude/skills/press1-check/SKILL.md`
 - `skills/plan-archive/SKILL.md` → `~/.claude/skills/plan-archive/SKILL.md`
 - `hooks/worktree-edit-gate.py` → wire as a `PreToolUse` hook (see [Hooks](#hooks-setup) below)
-- `hooks/plan-review-gate.py` + `lib/plan_files_lib.py` → wire as two `PreToolUse` hooks (Phase 1 on `ExitPlanMode`, Phase 2 on `Bash`)
+- `hooks/plan-review-gate.py` + `lib/plan_files_lib.py` + `lib/shell_commands.py` → wire as two `PreToolUse` hooks (Phase 1 on `ExitPlanMode`, Phase 2 on `Bash`)
 - `hooks/feedback-memory-gate.py` → wire as a `PostToolUse` hook on `Write`
-- `hooks/git-workflow-gate.py` → wire as TWO hooks: `PreToolUse` on `Bash` (with `--pre-tool-use` mode arg) and `PostToolUse` on `Bash` (with `--post-tool-use` mode arg)
+- `hooks/git-workflow-gate.py` + `lib/shell_commands.py` → wire as TWO hooks: `PreToolUse` on `Bash` (with `--pre-tool-use` mode arg) and `PostToolUse` on `Bash` (with `--post-tool-use` mode arg)
+- `hooks/press1-prevent-gate.py` → wire as a `PreToolUse` hook on `Bash`; it needs no other file
+
+A hook looks for its `lib/` files in the `lib/` folder beside its own folder (`~/.claude/hooks/x.py` uses `~/.claude/lib/`), then in its own folder.
+
+## Upgrading to v1.2
+
+v1.2.0 fixes a security problem in `press1-prevent-gate`. See the [changelog](CHANGELOG.md).
+
+- **Cloned the repo:** `git -C ~/.claude/plugins/claude-mechanisms-tools pull`. The hook paths are the same, so there is no installer to run again.
+- **Copied single files:** copy the hook again, and add `lib/shell_commands.py` for `git-workflow-gate.py` and `plan-review-gate.py`.
+- **What you will notice:** `press1-prevent-gate` approves reads only, so `git commit`, `git push` and other writes go to the normal prompt.
 
 ## Hooks setup
 
@@ -116,7 +128,7 @@ Or manually — add these two entries:
 }
 ```
 
-The gate is silent on pass. It emits when:
+The gate is silent on pass. It checks each git command in the folder it acts on (`git -C <dir>`, `bash -c` and chains included), and leaves text that only mentions git alone. It emits when:
 - `cd <dir> && git ...` chain detected (deny — use `git -C` instead)
 - Commit attempted on `main`/`master` (deny — branch first)
 - Commit message format invalid or unknown type (deny — fix the message)
@@ -129,6 +141,30 @@ The gate is silent on pass. It emits when:
 - Push succeeded but no PR exists (info nag — open PR)
 
 **Per-repo override**: drop a `.commit-types` file at the repo root with one type per line to extend or replace the default `ALLOWED_COMMIT_TYPES`. Default set: `fix`, `refactor`, `docs`, `feat`, `chore`, `archive`, `test`, `style`, `perf`, `ci`, `build`, `revert`.
+
+### press1-prevent-gate (v1.1, reads only since v1.2)
+
+PreToolUse on `Bash` matcher. The included `install-press1-prevent-gate.sh` wires it idempotently:
+
+```bash
+~/.claude/plugins/claude-mechanisms-tools/hooks/install-press1-prevent-gate.sh
+```
+
+Or manually, add this entry under `hooks.PreToolUse`:
+
+```json
+{
+  "matcher": "Bash",
+  "hooks": [
+    {
+      "type": "command",
+      "command": "python3 ~/.claude/plugins/claude-mechanisms-tools/hooks/press1-prevent-gate.py"
+    }
+  ]
+}
+```
+
+It approves a line only when it can read all of it, every command in it is a known read, and each one matches a `Bash(...)` rule you already have. For everything else it says nothing and the normal prompt appears. Git in another folder (`cd <dir> && git status`) also needs `Bash(git -C:*)` or `Bash(git:*)`.
 
 ### plan-review-gate (v0.2)
 

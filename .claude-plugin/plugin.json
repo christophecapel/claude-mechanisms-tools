@@ -1,6 +1,6 @@
 {
   "name": "claude-mechanisms-tools",
-  "description": "Tools that implement the mechanisms in claude-mechanisms. v0.1 Session Hygiene: /check, worktree-edit-gate, /press1-check.",
-  "version": "0.1.0",
+  "description": "Tools that implement the mechanisms in claude-mechanisms: hooks and skills for session hygiene, plan discipline, error audits, memory discipline, git workflow and permission prompts.",
+  "version": "1.2.0",
   "author": "Christophe Capel"
 }
