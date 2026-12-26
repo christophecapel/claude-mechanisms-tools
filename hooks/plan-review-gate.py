@@ -565,7 +565,8 @@ def main():
 
     if mode == "phase2":
         # Fast path: no pull request command can be in this string
-        if not isinstance(command, str) or not re.search(r"\bgh\b", command):
+        if not isinstance(command, str) or not re.search(
+                r"\bgh\b", re.sub(r"[\\'\"]", "", command)):
             allow()
         if pr_calls is None:
             if re.search(r"\bpr\b", command):

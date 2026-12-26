@@ -653,8 +653,38 @@ class TestRealForms(unittest.TestCase):
         self.assertDenied(f"git -C {self.feat} switch main", self.main, "Uncommitted changes")
 
     def test_unreadable_folder(self):
-        self.assertDenied('git -C "$NOT_SET_ANYWHERE" commit -m "feat: x"', self.feat, "Write the folder out")
-        self.assertIsNone(self.ask('git -C "$NOT_SET_ANYWHERE" status', self.feat))
+        """Normal work in a loop or with a variable is warned about, never denied."""
+        for command in ('git -C "$NOT_SET_ANYWHERE" commit -m "feat: x"', 'git -C "$REPO_X" commit -m "fix: a"',
+                        'for r in a b; do git -C "$r" push; done', 'git -C "$(some command)" checkout main'):
+            with self.subTest(command):
+                out = self.ask(command, self.feat)
+                self.assertIsNone(decision(out))
+                self.assertIn("Not checked", context(out))
+        for command in ('git -C "$NOT_SET_ANYWHERE" status', 'git -C "$D_X" checkout -b x', 'git -C "$D_X" switch -c x'):
+            with self.subTest(command):
+                self.assertIsNone(self.ask(command, self.feat))
+
+    def test_a_readable_command_beside_an_unreadable_one_is_still_checked(self):
+        self.assertDenied('git -C "$NOT_SET_ANYWHERE" push; git commit -m "feat: x"', self.main, "Cannot commit to main")
+
+    def test_popd_goes_back(self):
+        self.assertIsNone(self.ask("pushd /x; popd; git status", self.feat))
+        self.assertDenied("pushd /x; git status; popd", self.feat, "Do not chain")
+
+    def test_piped_into_a_shell_or_spelled_with_a_backslash(self):
+        for command in ("echo 'git commit -m x' | bash", 'g\\it commit -m "feat: x"', "g''it commit -m 'feat: x'"):
+            with self.subTest(command):
+                self.assertDenied(command, self.main, "Cannot commit to main")
+
+    def test_too_long_or_too_deep_is_warned_about(self):
+        import time
+        for command in ("git status " + "$(" * 900 + ")" * 900, "git status " + "''" * 150000):
+            started = time.time()
+            out = self.ask(command, self.feat)
+            self.assertIsNone(decision(out))
+            self.assertIn("didn't check", context(out))
+            self.assertLess(time.time() - started, 3)
+            self.assertIsNone(self.ask(command, self.feat, "--post-tool-use"))
 
     def test_post_commit_in_another_folder(self):
         out = self.ask(f'git -C {self.feat} commit -m "feat: x"', self.main, "--post-tool-use")

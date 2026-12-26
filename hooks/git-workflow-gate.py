@@ -53,9 +53,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 try:
-    from shell_commands import cd_then_git, git_calls
+    from shell_commands import TooComplex, cd_then_git, git_calls
 except ImportError:  # this hook was copied without lib/; main() says so
     cd_then_git = git_calls = None
+    TooComplex = ValueError
 
 # --- Configuration ---
 
@@ -282,6 +283,11 @@ def is_file_restore(git_cmd):
     return False
 
 
+def creates_branch(words):
+    """True for `git checkout -b` and `git switch -c`: dirty work may move to a new branch."""
+    return any(word in ("-b", "-B", "-c", "-C") for word in words)
+
+
 def switches_to(call):
     """The branch a `git checkout` or `git switch` leaves the folder on, when that is sure:
     a new branch that doesn't exist yet, or an existing one. None otherwise."""
@@ -321,8 +327,7 @@ def gate_pre_checkout(git_cmd, cwd):
     if is_file_restore(git_cmd):
         return
 
-    parts = git_cmd.split()
-    if any(flag in parts for flag in ("-b", "-B", "-c", "-C")):
+    if creates_branch(git_cmd.split()):
         return
 
     repo_root = get_repo_root(cwd)
@@ -574,10 +579,10 @@ def check_git_calls(calls):
         gated = call.sub in ("commit", "push") or (
             call.sub in ("checkout", "switch") and not is_file_restore(call.text))
         if call.folder is None:
-            if gated:
-                deny(
-                    f"The folder of this `git {call.sub}` comes from a variable or a command "
-                    f"this gate can't read, so its checks can't run. Write the folder out: "
+            if gated and not creates_branch(call.args):
+                warn_later(
+                    f"Not checked: the folder of this `git {call.sub}` comes from a variable or a "
+                    f"command this gate can't read. With the folder written out it is checked: "
                     f"`git -C /full/path {call.sub} ...`."
                 )
             continue
@@ -626,8 +631,8 @@ def main():
     tool_input = hook_input.get("tool_input") or hook_input.get("toolInput", {})
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
 
-    # Fast path: no git command can be in this string
-    if not isinstance(command, str) or "git" not in command:
+    # Fast path: no git command can be in this string (`g\\it` and `g''it` are git too)
+    if not isinstance(command, str) or "git" not in re.sub(r"[\\'\"\n]", "", command):
         allow()
 
     if git_calls is None:
@@ -637,6 +642,13 @@ def main():
                 "Copy it from claude-mechanisms-tools to the lib/ folder beside hooks/, or into "
                 "the same folder as this hook."
             )
+        allow()
+
+    try:
+        calls = git_calls(command, cwd)
+    except TooComplex as e:
+        if mode == "--pre-tool-use":
+            warn(f"git-workflow-gate didn't check this command: {e}. Run its git commands on their own.")
         allow()
 
     # Gate 0: BLOCK `cd <dir> && git ...` chains (PreToolUse only)
@@ -649,10 +661,10 @@ def main():
                 f"instead. Chained `cd` leaks shell state and has caused "
                 f"wrong-directory commits."
             )
-        check_git_calls(git_calls(command, cwd))  # denies or warns (exits), or returns
+        check_git_calls(calls)  # denies or warns (exits), or returns
 
     elif mode == "--post-tool-use":
-        for call in git_calls(command, cwd):
+        for call in calls:
             if call.folder is None:
                 continue
             if call.sub == "commit":

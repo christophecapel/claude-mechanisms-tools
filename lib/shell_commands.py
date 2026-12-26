@@ -62,7 +62,16 @@ class _Stage:
     subs: list = field(default_factory=list)
     stdin: str | None = None  # body of the stage's own heredoc
     opens: int = 0  # subshell "(" before the command
+    piped: bool = False  # it reads the output of the stage before it
     closes: int = 0
+
+
+class TooComplex(ValueError):
+    """The command is longer or nested deeper than this reads. Say it wasn't checked."""
+
+
+_MAX_LENGTH = 100_000  # about half a second in the worst case
+_MAX_DEPTH = 50
 
 
 class _Scanner:
@@ -74,6 +83,8 @@ class _Scanner:
     """
 
     def __init__(self, command: str):
+        if len(command) > _MAX_LENGTH:
+            raise TooComplex("too long")
         self.s, self.n = command, len(command)
         self.stages: list[_Stage] = []
         self._pending: list[tuple[bool, str, bool, _Stage]] = []
@@ -81,6 +92,8 @@ class _Scanner:
         self._list(0, "", ())
 
     def _nested(self, i: int, closer: str, scope: tuple) -> int:
+        if len(scope) >= _MAX_DEPTH:
+            raise TooComplex("nested too deep")
         self._ids += 1
         return self._list(i, closer, scope + (self._ids,))
 
@@ -165,12 +178,12 @@ class _Scanner:
         def add(piece: str) -> None:
             cur.words += piece
 
-        def finish() -> None:
+        def finish(pipe: bool = False) -> None:
             nonlocal cur
             cur.words = cur.words.strip()
             if cur.words or cur.opens or cur.closes:
                 self.stages.append(cur)
-            cur = _Stage(scope)
+            cur = _Stage(scope, piped=pipe)
 
         while i < n:
             run = _ORDINARY.match(s, i)
@@ -229,7 +242,7 @@ class _Scanner:
                 i += 2
             elif c == ";" or (c == "|" and s[i - 1:i] != ">") or (
                     c == "&" and s[i + 1:i + 2] != ">" and s[i - 1:i] not in (">", "<")):
-                finish()
+                finish(pipe=c == "|")
                 i += 1
             elif c == "(":
                 before = cur.words.strip()
@@ -314,18 +327,19 @@ def _commands(command: str, cwd: str | Path | None, outer: dict):
     """Yield each command the shell would run, with the variables and folder in effect
     at that point. A folder that can't be worked out keeps its `$`."""
     start = {k: _as_text(v) for k, v in os.environ.items() if not k.startswith("GIT_")}
-    # One state per scope: [variables, exported ones, folder].
-    scopes: dict[tuple, list] = {(): [[{**start, **outer}, dict(outer), Path(cwd) if cwd else None]]}
+    # One state per scope: [variables, exported ones, folder, folders pushd left behind].
+    scopes: dict[tuple, list] = {(): [[{**start, **outer}, dict(outer), Path(cwd) if cwd else None, ()]]}
+    printed = None  # what the last command prints, when it is an echo
     for stage in _Scanner(command).stages:
         for depth in range(1, len(stage.scope) + 1):  # a substitution starts as a copy
             key = stage.scope[:depth]
             if key not in scopes:
-                env, exported, workdir = scopes[key[:-1]][-1]
-                scopes[key] = [[dict(env), dict(exported), workdir]]
+                env, exported, *folders = scopes[key[:-1]][-1]
+                scopes[key] = [[dict(env), dict(exported), *folders]]
         stack = scopes[stage.scope]
         for _ in range(stage.opens):
-            stack.append([dict(stack[-1][0]), dict(stack[-1][1]), stack[-1][2]])
-        env, exported, workdir = state = stack[-1]
+            stack.append([dict(stack[-1][0]), dict(stack[-1][1]), *stack[-1][2:]])
+        env, exported, workdir, _ = state = stack[-1]
         if workdir is not None:
             env["PWD"] = str(workdir)
         subs = iter(stage.subs)
@@ -338,7 +352,9 @@ def _commands(command: str, cwd: str | Path | None, outer: dict):
             exported.update({k: v for k, v in local.items() if k in exported})
         elif not _changes_state(tokens[at:], words, state):
             given = {k: _plain(v) for k, v in {**exported, **local}.items()}
-            yield _Command(words, given, workdir, stage.stdin)
+            yield _Command(words, given, workdir, printed if stage.piped and stage.stdin is None else stage.stdin)
+        echo = words[:1] in (["echo"], ["printf"])
+        printed = " ".join(w for w in words[1:] if not re.fullmatch(r"-[neE]+", w)) if echo else None
         for _ in range(min(stage.closes, len(stack) - 1)):
             stack.pop()
 
@@ -370,7 +386,7 @@ def _leading_words(tokens: list, env: dict) -> tuple[dict, int]:
 
 def _changes_state(tokens: list, words: list, state: list) -> bool:
     """Apply `cd`, `export` and the like to `state`. False for any other command."""
-    env, exported, workdir = state
+    env, exported, workdir, left = state
     name = words[0]
     if name in ("export", "declare", "typeset", "local", "readonly"):
         exports = name == "export" or any(re.match(r"-\w*x", w) for w in words[1:])
@@ -387,7 +403,12 @@ def _changes_state(tokens: list, words: list, state: list) -> bool:
     elif name in ("for", "read", "select"):  # its value is only known while it runs
         for key in words[1:2] if name != "read" else words[1:]:
             env.pop(key, None)
+    elif name == "popd":
+        if left:
+            state[2], state[3] = left[-1], left[:-1]
     elif name in ("cd", "pushd"):
+        if name == "pushd":
+            state[3] = left + (workdir,)
         args = [w for w in words[1:] if not w.startswith("-") and not _REDIRECT.match(w)]
         if args:
             to = _path(args[0])

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-from shell_commands import cd_then_git, git_calls, pr_calls  # noqa: E402
+from shell_commands import TooComplex, cd_then_git, git_calls, pr_calls  # noqa: E402
 
 
 class GitCalls(unittest.TestCase):
@@ -44,6 +44,23 @@ class GitCalls(unittest.TestCase):
                         "cat <<EOF\n$(git commit)\nEOF", "find . -exec git commit \\;"):
             with self.subTest(command):
                 self.assertEqual(self._one(command)[0], "commit")
+
+    def test_pushd_and_popd(self):
+        self.assertEqual(self._one("pushd /x; popd; git status")[1], "/base")
+        self.assertEqual(self._one("pushd /x; pushd /y; popd; git status")[1], "/x")
+        self.assertEqual(self._one("popd; git status")[1], "/base")
+        self.assertIsNone(cd_then_git("pushd /x; popd; git status"))
+
+    def test_text_piped_into_a_shell(self):
+        self.assertEqual(git_calls("echo 'git push -f' | bash", "/")[0].text, "git push -f")
+        self.assertEqual(git_calls("echo -e 'git push' | sudo sh -s", "/")[0].text, "git push")
+        self.assertEqual(git_calls("echo 'git push' ; bash", "/"), [])
+        self.assertEqual(git_calls("echo 'git push' | cat", "/"), [])
+
+    def test_caps(self):
+        for command in ("$(" * 900 + ")" * 900, "''" * 150000):
+            with self.assertRaises(TooComplex):
+                git_calls(command, "/")
 
     def test_a_subshell_keeps_its_folder_to_itself(self):
         got = [(c.sub, str(c.folder)) for c in git_calls("(cd /a && git push); git commit", "/base")]
