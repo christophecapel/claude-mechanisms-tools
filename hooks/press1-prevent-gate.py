@@ -16,8 +16,8 @@ of your prompts have this shape.
 Safety invariant: NO NEW TRUST, AND ONLY READS
 ----------------------------------------------
 Approved only when the whole line fits a small strict grammar (see "The grammar"),
-every command in it is a known read with known options, AND each one matches a prefix
-you already allowlisted. Before v1.2.0 any allowlisted command was approved, writes
+every command in it is a known read, every option is listed by exact name, AND each one
+matches a prefix you already allowlisted. Before v1.2.0 any allowlisted command was approved, writes
 included, and quoting could hide a second command from the check.
 
 Belt and braces: Claude Code's precedence is deny > ask > defer > allow, and deny and
@@ -27,6 +27,9 @@ prompt into a silent allow, which is why it has to be right about what it approv
 
 Anything the grammar doesn't cover gets no output, so the normal prompt takes over.
 That is always safe.
+
+One limit: a repo's own git settings can start a program on a plain `git diff`,
+`git log -p` or `git status`. That comes with the allow rule for git, not with this hook.
 
 Exit code is always 0. Stdlib only, one file, no lib/ needed.
 
@@ -202,20 +205,48 @@ def _assigned(s: str, i: int, env: dict) -> tuple[str, bool, int]:
 # ---- What may run ----------------------------------------------------------
 # Command -> the options it may have. Not here: anything that writes, starts another
 # program (awk, xargs, env, python3, find -exec) or opens an app.
-def _only(pattern: str):
-    allowed = re.compile(pattern, re.ASCII)
-    return lambda args: all(allowed.fullmatch(a) for a in args if a.startswith("-") and a != "-")
+# Options are listed by exact name, never by the look of them: git reads `-q-output=x` as
+# `--output=x`, so a pattern such as "a dash and some letters" approves a write. A word that
+# starts with a dash must be one of:
+#   letters  one or more of these single letters behind one dash; none of them takes a value
+#   exact    the whole word, as written here
+#   values   an option with its value in the same word, and what that value may look like
+# The value of `-n 5` is the next word: if it starts with a dash it has to be listed too.
+def _options(letters: str = "", exact: str = "", values: str = r"(?!)"):
+    cluster = re.compile(f"-[{letters}]+" if letters else r"(?!)", re.ASCII)
+    names, valued = set(exact.split()), re.compile(values, re.ASCII)
+    return lambda args: all(a in names or cluster.fullmatch(a) or valued.fullmatch(a)
+                            for a in args if a.startswith("-") and a != "-")
 
 
-_GIT_OPTIONS = _only(
-    r"-[a-zA-NP-Z0-9][^ O]*|--|--(?:oneline|stat|numstat|shortstat|name-only|name-status|cached|staged|all|graph|decorate|"
-    r"reverse|follow|merges|no-merges|first-parent|no-color|short|branch|porcelain|show-toplevel|show-current|verify|"
-    r"quiet|git-dir|git-common-dir|abbrev-ref|count|left-right|no-patch|patch|exit-code|check|others|exclude-standard|"
-    r"full-name|tags|branches|remotes|merge-base|is-ancestor|word-diff|no-renames|ignored|recurse-submodules)|"
-    r"--(?:format|pretty|since|until|after|before|author|grep|date|diff-filter|unified|max-count|abbrev|color|stat|"
-    r"untracked-files|porcelain|short|word-diff)=.*|--(?:since|until|after|before|author|grep|max-count)")
-_GIT_READS = {"status", "log", "show", "diff", "rev-parse", "rev-list", "ls-files", "ls-tree", "merge-base", "blame",
-              "shortlog", "grep"}
+_GIT_LONG = (
+    "-- --oneline --stat --numstat --shortstat --name-only --name-status --cached --staged --all --graph --decorate "
+    "--reverse --follow --merges --no-merges --first-parent --no-color --short --branch --porcelain --show-toplevel "
+    "--show-current --verify --quiet --git-dir --git-common-dir --abbrev-ref --count --left-right --no-patch --patch "
+    "--exit-code --check --others --exclude-standard --full-name --tags --branches --remotes --is-ancestor "
+    "--word-diff --no-renames --ignored --since --until --after --before --author --grep --max-count ")
+# What a commit format may ask for: hashes, people, dates, subject, body, refs, colours, padding.
+# `%G?` starts gpg, and any other name (`--pretty=x`) is looked up in the repo's settings.
+_PLACEHOLDER = (r"%[-+ ]?(?:[HhTtPpdDSesfbBNmn%]|[ac][nNeElLdDrtiIsh]|g[dDnNeEs]|x[0-9a-fA-F]{2}|"
+                r"C(?:red|green|blue|reset|\([\w #,-]*\))|w\([\d,]*\)|(?:<|>|>>|><)\|?\([\w ,-]*\))")
+_FORMAT = (rf"(?:t?format:(?:[^%]|{_PLACEHOLDER})*|[^%]*{_PLACEHOLDER}(?:[^%]|{_PLACEHOLDER})*|"
+           r"|oneline|short|medium|full|fuller|reference|email|mboxrd|raw)")
+_GIT_VALUES = (rf"--(?:format|pretty)={_FORMAT}|" r"--(?:since|until|after|before|author|grep|date)=.*|"
+               r"--(?:unified|max-count|abbrev|short)=\d+|--stat=[\d,]+|--diff-filter=[A-Za-z]+|"
+               r"--(?:color|untracked-files|word-diff)=[a-z]+|--porcelain=(?:v?\d)")
+_LOG = _options("abcEFgimpPqRstuwWz", _GIT_LONG + "-n -S -G -L -M -C -B",
+                _GIT_VALUES + r"|-n?\d+|-U\d+|-[SG][\w. ]+|-L\d+,\+?\d+(?::.*)?")
+_GIT_READS = {
+    "log": _LOG, "show": _LOG,
+    "diff": _options("abpqRsuwWz", _GIT_LONG + "-S -G -M -C -B", _GIT_VALUES + r"|-U\d+|-[SG][\w. ]+"),
+    "status": _options("bsvz", _GIT_LONG + "-uno -uall -unormal", _GIT_VALUES),
+    "blame": _options("befnpstw", _GIT_LONG + "-L -M -C", _GIT_VALUES + r"|-L\d+,\+?\d+"),
+    "grep": _options("acEFGhHiIlLnopPqvwWz", _GIT_LONG + "-e -A -B -C -m", _GIT_VALUES + r"|-[ABCm]?\d+"),
+    "shortlog": _options("cens", _GIT_LONG, _GIT_VALUES), "rev-parse": _options("q", _GIT_LONG, _GIT_VALUES),
+    "rev-list": _options("", _GIT_LONG + "-n", _GIT_VALUES + r"|-n?\d+"),
+    "ls-files": _options("cdmostuvz", _GIT_LONG, _GIT_VALUES), "ls-tree": _options("dlrtz", _GIT_LONG, _GIT_VALUES),
+    "merge-base": _options("a", _GIT_LONG, _GIT_VALUES),
+}
 _GIT_LISTS = {
     "branch": re.compile(r"-[arv]+|--(?:show-current|list|all|remotes)"),
     "remote": re.compile(r"-v"),
@@ -238,14 +269,20 @@ def _git(args: list) -> bool:
         if sub in ("worktree", "stash") and rest[:1] != ["list"]:
             return False
         return all(_GIT_LISTS[sub].fullmatch(a) for a in rest)
-    return sub in _GIT_READS and _GIT_OPTIONS(rest)
+    return sub in _GIT_READS and _GIT_READS[sub](rest)
 
 
-_GH_OPTIONS = _only(r"-[RqLsHBSAlacj]|--(?:repo|json|jq|state|limit|head|base|search|author|label|comments|name-only|log|"
-                    r"log-failed|workflow|branch|required|job|watch|interval|paginate|exit-status)(?:=.*)?")
+_GH_OPTIONS = _options("", (
+    "-R -q -L -s -H -B -S -A -l -a -c -j --repo --json --jq --state --limit --head --base --search --author --label "
+    "--comments --name-only --log --log-failed --workflow --branch --required --job --watch --interval --exit-status"),
+    r"--(?:repo|json|jq|state|limit|head|base|search|author|label|workflow|branch|job|interval)=.*")
 _GH_READS = {"pr": {"view", "list", "checks", "diff", "status"}, "run": {"view", "list", "watch"},
              "issue": {"view", "list", "status"}, "repo": {"view", "list"}, "label": {"list"},
              "workflow": {"list", "view"}, "release": {"view", "list"}}
+
+
+# `env` and `$ENV` in a jq filter print the environment, tokens included. `.env` is only a field.
+_JQ_ENV = re.compile(r"(?<![.\w])(?:env|ENV)\b")
 
 
 def _gh_api_read(args: list) -> bool:
@@ -281,29 +318,35 @@ def _on_github(args: list) -> bool:
 
 
 def _gh(args: list) -> bool:
+    if any(_JQ_ENV.search(a) for i, a in enumerate(args) if a.startswith("--jq=") or args[i - 1:i] in (["-q"], ["--jq"])):
+        return False
     if args[:1] == ["api"]:
         return _gh_api_read(args[1:])
     return _on_github(args) and args[1:2] != [] and args[1] in _GH_READS.get(args[0], ()) and _GH_OPTIONS(args[2:])
 
 
 _SED_PRINTS = re.compile(r"(?:\d+|\$)(?:,(?:\d+|\$))?p(?:;(?:\d+|\$)(?:,(?:\d+|\$))?p)*")
-_FIND = _only(r"-(?:name|iname|path|type|maxdepth|mindepth|mtime|mmin|size|newer|not|o|a|print)")
-_LETTERS = _only(r"-[A-Za-z0-9]+")
+_JQ_OPTIONS = _options("cCeMnrsS", "--arg --raw-output")
+_NUMBER = r"-\d+|-[nc]\d+"
+_SORT_KEY = r"\d+(?:\.\d+)?[bdfgiMnhrRV]*"
 READ_ONLY = {
     "git": _git, "gh": _gh,
-    "ls": _only(r"-[A-Za-z0-9@]+"), "cat": _LETTERS, "wc": _LETTERS, "pwd": _only(r"-[LP]"),
-    "echo": lambda args: True,
-    "head": _only(r"-(?:\d+|[nc]\d*|q|v)"), "tail": _only(r"-(?:\d+|[nc][+-]?\d*|q|v|r)"),
-    "grep": _only(r"-[A-Za-z0-9]+|--(?:include|exclude|exclude-dir|color)=.*|--"),
-    "cut": _only(r"-[dfcbs].*"), "tr": _only(r"-[cdsC]+"), "sort": _only(r"-[bdfgiMnhrRuVk0-9.,]+|-t.?"),
+    "ls": _options("aAbBcCdfFgGhHiklLmnopqrRsStTuUxX1@", "-D"), "cat": _options("AbeEnstTuv"), "wc": _options("clLmw"),
+    "pwd": _options("LP"), "echo": lambda args: True,
+    "head": _options("qv", "-n -c", _NUMBER), "tail": _options("qrv", "-n -c", _NUMBER + r"|-[nc]\+\d+"),
+    "grep": _options("abcEFGhHiIlLnoPqrRsvwxy", "-- -e -A -B -C -m",
+                     r"-[ABCm]?\d+|--(?:include|exclude|exclude-dir|color)=.*"),
+    "cut": _options("s", "-d -f -c -b", r"-d.|-[fcb][\d,-]+"), "tr": _options("cCds"),
+    "sort": _options("bdfghiMnrRuV", "-k -t", rf"-t.|-k{_SORT_KEY}(?:,{_SORT_KEY})?"),
     "uniq": lambda args: all(re.fullmatch(r"-[cdiu]+", a) for a in args),  # a second name is written to
-    "diff": _only(r"-[A-Za-km-z0-9]+"), "stat": _LETTERS, "file": _only(r"-[bhiIL]+"),
+    "diff": _options("abBcdeiNpqrstuwy", "-U -C", r"-[UC]\d+"),  # not -l: it starts pr
+    "stat": _options("FLlnqrsx", "-f -c"), "file": _options("bhiIL"),  # not -C: it writes a file
     "date": lambda args: all(re.fullmatch(r"-u|\+.*", a) for a in args),  # `date 0101` sets the clock
-    "which": _only(r"-a"), "readlink": _only(r"-[fn]"), "basename": _only(r"-a"), "dirname": _only(r"$^"),
+    "which": _options("a"), "readlink": _options("fn"), "basename": _options("a"), "dirname": _options(),
     "cd": lambda args: len(args) == 1 and not args[0].startswith("-"),
     "sleep": lambda args: len(args) == 1 and args[0].isdigit(),
-    "find": _FIND,
-    "jq": _only(r"-[rceSsnMC]+|--(?:arg|raw-output)"),
+    "find": _options("", "-name -iname -path -type -maxdepth -mindepth -mtime -mmin -size -newer -not -o -a -print"),
+    "jq": lambda args: _JQ_OPTIONS(args) and not any(_JQ_ENV.search(a) for a in args),
     "sed": lambda args: len(args) > 1 and args[0] == "-n" and bool(_SED_PRINTS.fullmatch(args[1]))
     and not any(a.startswith("-") for a in args[2:]),
 }
@@ -355,11 +398,10 @@ def load_allow_prefixes(paths: list[str]) -> list[tuple[str, bool]]:
     for p in paths:
         try:
             with open(p) as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
+                rules = json.load(fh)["permissions"]["allow"]
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):  # not there, or not the usual shape
             continue
-        rules = (data.get("permissions") or {}).get("allow") or []
-        for rule in rules:
+        for rule in rules if isinstance(rules, list) else []:
             if not isinstance(rule, str):
                 continue
             m = re.match(r"^Bash\((.*)\)$", rule)

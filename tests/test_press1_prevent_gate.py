@@ -11,6 +11,8 @@ a `git push` or `rm` behind the same prefix must still abstain.
 
 HiddenCommandFuzz runs what the hook approves in bash and zsh. More of it, by hand:
   python3 -m tests.test_press1_prevent_gate --fuzz 200000
+OptionFuzz does the same with the options of every read, in a real git repo:
+  python3 -m tests.test_press1_prevent_gate --fuzz-options 60000
 """
 import json
 import subprocess
@@ -206,6 +208,20 @@ class Press1PreventGateTest(unittest.TestCase):
                 with self.subTest(command, rules=rules):
                     (self.assertAllowed if allowed else self.assertAbstained)(command)
 
+    def test_settings_of_another_shape_are_ignored(self):
+        for text in ("[]", "null", '{"permissions": []}', '{"permissions": {"allow": 5}}', '{"permissions": {"allow": [5]}}',
+                     '{"permissions": {"allow": "Bash(git:*)"}}', "[" * 100000):
+            with self.subTest(text[:40]):
+                self.settings.write_text(text)
+                r = subprocess.run([sys.executable, str(GATE)], capture_output=True, text=True, env={
+                    "CLAUDE_PRESS1_PREVENT_SETTINGS": str(self.settings), "PATH": "/usr/bin:/bin"},
+                    input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "W=1; git status"}}))
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_a_very_long_or_deep_command_is_never_approved(self):
+        for command in ("W=1; git status " + "a" * 9000, "W=1; git status " + "$(" * 900 + ")" * 900, "W=1; ls " + "''" * 150000):
+            self.assertAbstained(command)
+
     def test_input_of_another_shape_is_ignored(self):
         for text in ("", "[]", "null", "7", '"x"', "{bad", '{"tool_name": "Bash", "tool_input": []}',
                      '{"tool_name": "Bash", "tool_input": "ls; pwd"}', '{"tool_name": "Bash", "tool_input": null}',
@@ -214,6 +230,40 @@ class Press1PreventGateTest(unittest.TestCase):
                 r = subprocess.run([sys.executable, str(GATE)], input=text, capture_output=True, text=True,
                                    env={"CLAUDE_PRESS1_PREVENT_SETTINGS": str(self.settings), "PATH": "/usr/bin:/bin"})
                 self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+
+class ExactOptions(unittest.TestCase):
+    """Options are listed by name: git reads `-q-output=x` as `--output=x`."""
+
+    REFUSED = (
+        "git log -q-output=marker -p", "git show -q-output=x", "git blame -l-output=x f", "git shortlog -n-output=x HEAD",
+        "git log -q-ext-diff -p", "git log --outpu=x", "git diff --ext", "git log --format=%G?", "git log --pretty=format:%GS",
+        "git grep -nOless a", "git log -p-output=x", "git diff -b-output=x", "sort -ro x f", "sort -k1o x f", "sort -uox f",
+        "sort -T. f", "file -bC", "diff -ul f g", "uniq f x", "date -r1 0101", "sed -ni 1p f", "sed -n -i 1p f",
+        "find . -delete", "find . -fprint x", "find . -name -delete", "tail -f f", "gh pr view 1 -w", "gh pr view 1 --web=true",
+        "gh pr view 1 -cw", "gh run view 1 --lo", "git log -1 '--format=%+G?'", "git log -1 '--format=%-GS'", "git log -1 '--format=% GS'",
+        "git show --pretty=format:%+GK", "git shortlog --format=%+GS HEAD", "git rev-list --format=%+G? HEAD",
+        "git log --format=%<(9)%G?", "git log --format=%h%zz", "git log --format=%", "git log --pretty=named", "git log --format=named",
+        "git log --format=%(describe)", "gh pr view 1 -R evil.com/o/r", "gh pr view https://evil.com/o/r/pull/1",
+        "gh repo view evil.com/o/r", "gh pr view 1 --repo=evil.com/o/r", "gh pr view 1 --template x", "gh pr view 1 --json a -q env",
+        "gh pr view 1 --json a --jq '.a|$ENV.X'", "gh pr view 1 --json a --jq=env.X", "gh api repos/o/r -q env.GH_TOKEN",
+        "jq -n env", "jq -n '$ENV.HOME'", "jq -r '[env]' f", "find . -printf %p", "git for-each-ref --format=%(refname)", "jq -rf x", "stat -Lt f")
+    READS = (
+        "git log --oneline -5", "git log -n 5 -p -- f", "git log -S foo --since=6h", "git log -L10,20:a-b.py", "git diff -U0 HEAD",
+        "git show --stat HEAD", "git status -sb", "git status -uno --porcelain=v1", "git grep -il -A3 foo -- d", "git branch -vv",
+        "git blame -L 10,20 f", "git rev-list --count --left-right a...b", "git ls-tree -r --name-only HEAD",
+        "git log '--format=%C(auto)%h%Creset %<(20,trunc)%an %+b%n%x09%%'", "git log --pretty=oneline", "git log --pretty=format:%H",
+        "git show --format= --stat", "gh pr view 1 -R o/r", "gh pr view https://github.com/o/r/pull/1", "gh repo view o/r",
+        "jq -r .env f", "git log '--format=%h %ad %s' --date=format:%d/%m", "ls -laT", "grep -rniE a d", "grep -A12 -B2 a f", "head -c 500 f",
+        "tail -n +5 f", "sort -rn -k2,2nr -t: f", "cut -d: -f1,3- f", "wc -lc f", "stat -f %z f", "find . -name x -maxdepth 2",
+        "jq -rc .a f", "diff -u f g", "sed -n 5,9p f", "gh pr view 1 --json state -q .state", "gh run view 5 --log-failed")
+
+    def test_options_are_exact(self):
+        import shlex
+        evaluate = load_gate().evaluate
+        for command in self.REFUSED + self.READS:
+            with self.subTest(command):
+                self.assertEqual(evaluate(f"W=1; {command}", [(shlex.split(command)[0], True)]), command in self.READS)
 
 
 class HiddenCommandFuzz(unittest.TestCase):
@@ -267,6 +317,164 @@ class HiddenCommandFuzz(unittest.TestCase):
         self.assertEqual(bad, [])
 
 
+class OptionFuzz(unittest.TestCase):
+    """Options of every listed program, glued, cut short, clustered and mixed with ones that
+    write or start a program. Whatever the gate approves is run in a real git repo and may
+    change no file and start no other program. `gh` needs the network, so it isn't run: its
+    options are listed by hand. More of it: python3 -m tests.test_press1_prevent_gate --fuzz-options 100000"""
+
+    # Harmless words per program: options and operands that make it do its work. `-n_2` is two words.
+    GIT = {
+        "log": "-p --stat -n_2 -1 -q -s -S_a -Ga -L1,2:f --oneline --format=%h --since=1.day HEAD -- f",
+        "show": "-p -q -s --stat --format=%s -L1,2:f HEAD HEAD:f f", "diff": "--stat -U1 -w -b -q HEAD~1 HEAD -- f",
+        "blame": "-l -s -w -e -L1,2 HEAD f", "shortlog": "-n -s -e -c HEAD", "grep": "-n -i -l -e_a -A2 HEAD -- f",
+        "status": "-s -b -uno --porcelain", "rev-parse": "-q --verify --short HEAD", "rev-list": "-n_1 -2 --count HEAD",
+        "ls-files": "-s -o -c -z --others f", "ls-tree": "-r -l -t --name-only HEAD f", "merge-base": "-a --is-ancestor HEAD HEAD~1",
+        "branch": "-a -r -vv --list", "remote": "-v", "worktree": "list --porcelain", "stash": "list",
+    }
+    OTHER = {
+        "ls": "-l -a -R -t f d", "cat": "-n -e -v f", "wc": "-l -c f", "pwd": "-P -L", "head": "-n_2 -c_3 -2 -q f g",
+        "tail": "-n_+2 -c_3 -2 -r -q f g", "grep": "-n -r -i -l -e_a -A2 --include=*.x --color=always f d",
+        "cut": "-d: -f1 -c_1-2 -s f", "tr": "-d -s -c a b", "sort": "-r -n -k2,2n -t: -u f g", "uniq": "-c -d -u f g",
+        "diff": "-u -r -q -b -U1 f g", "stat": "-f_%z -x -L f", "file": "-b -i -h f", "date": "-u +%F",
+        "which": "-a ls", "readlink": "-f -n f", "basename": "-a f g", "dirname": "d/f", "sleep": "0", "cd": "d",
+        "find": ". -name_f -type_f -maxdepth_2 -newer_f -not -o -print", "jq": "-r -c -n -e --arg_a_b . f",
+        "sed": "-n_1,2p f", "echo": "-n a",
+    }
+    # Options that write or start a program somewhere, and names a write would show up under.
+    FORMATS = ("%G? %GG %GS %GK %GF %GP %GT %+G? %-GS %h %H %an %ad %s %+b %n %x25 %% %< %<(9) %C(red) %( %w(9) % %C G? GS "
+               "named oneline format: tformat: %(trailers) %gd").split()
+    HARM = ("--output=new --output=new --output=new -output=new --output new -o new -onew -o -O -Oless --ext-diff -ext-diff --open-files-in-pager "
+            "--open-files-in-pager=less --textconv --show-signature --format=%G? --pretty=%GS --contents=f --paginate "
+            "-delete -exec touch {} + ; -ok -fprint -fls -f0 -l -i -i.bak -C -m f -T . --files0-from=f --compress-program=less "
+            "--compress-program less --lines --in-place --in-place=x w x e -E -s -d -D -M new f g -w -r -v --help "
+            "--debug --exec-path=. -c diff.external=touch --config --set --file -F -I -X -x -Z -z 0101").split()
+
+    @classmethod
+    def commands(cls, count, seed):
+        import random
+        rnd = random.Random(seed)
+        programs = [["git", sub] for sub in cls.GIT] * 2 + [[p] for p in cls.OTHER]
+        letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@"
+        for program in programs:
+            own = (cls.GIT[program[1]] if program[0] == "git" else cls.OTHER[program[0]]).split()
+            yield program + " ".join(own).replace("_", " ").split()
+            yield program + own[0].split("_")
+        for _ in range(count):
+            program = rnd.choice(programs)
+            own = (cls.GIT[program[1]] if program[0] == "git" else cls.OTHER[program[0]]).split()
+            words = [w for w in own if rnd.random() < 0.4]
+            for _ in range(rnd.choice((1, 1, 1, 2, 3))):
+                new = rnd.choice(cls.HARM if rnd.random() < 0.7 else own)
+                kind = rnd.choice((0, 0, 0, 1, 1, 2, 3, 3, 4, 5, 6 if program[0] == "git" else 0))
+                if kind == 0 and words:  # glued to another word: -q + -output=new
+                    at = rnd.randrange(len(words))
+                    words[at] += new if rnd.random() < 0.6 else new.lstrip("-")
+                    continue
+                if kind == 1 and new.startswith("--"):  # cut short: --out=new
+                    name, eq, value = new.partition("=")
+                    new = name[:rnd.randint(2, len(name))] + eq + value
+                elif kind == 2:  # a cluster
+                    new = "-" + "".join(rnd.choice(letters) for _ in range(rnd.randint(1, 3)))
+                elif kind == 3:  # a cluster with a long option behind it
+                    new = "-" + rnd.choice(letters) + rnd.choice(("", "-")) + new.lstrip("-")
+                elif kind == 6:  # a commit format
+                    new = rnd.choice(("--format=", "--pretty=", "--pretty=format:")) + "".join(
+                        rnd.choice(cls.FORMATS) + rnd.choice(("", "", " ")) for _ in range(rnd.randint(1, 3)))
+                    words.insert(0, new)  # before the operands, or git takes it for one
+                    continue
+                elif kind == 4:
+                    new += rnd.choice(("=new", "new", "=", "=less"))
+                words.insert(rnd.randint(0, len(words)), new)
+            yield program + [part for w in words for part in w.split("_")]
+
+    @staticmethod
+    def make_repo(folder):
+        """A repo with history, files and a signed commit, and stand-ins for the programs others start."""
+        root = Path(folder)
+        repo, tools = root / "repo", root / "tools"
+        for d in (repo / "d", tools):
+            d.mkdir(parents=True)
+        for name in ("less", "more", "pr", "vi", "vim", "gpg", "ssh", "touch", "standin", "man", "open", "compress", "gzip"):
+            (tools / name).write_text(f'#!/bin/sh\necho x >> "{root}/started"\n')
+            (tools / name).chmod(0o755)
+        env = {"PATH": f"{tools}:/usr/bin:/bin:/opt/homebrew/bin", "HOME": folder, "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
+
+        def git(*args, text=None):
+            return subprocess.run(["git", "-C", str(repo), *args], env=env, input=text, capture_output=True, text=True,
+                                  check=True).stdout
+
+        git("init", "-q")
+        for key, value in (("user.name", "t"), ("user.email", "t@example.com"), ("core.pager", "standin"),
+                           ("core.editor", "standin"), ("gpg.program", "standin"),
+                           ("pretty.named", "%G?")):
+            git("config", key, value)
+        for turn in ("a:1\nb:2\n", "a:1\nb:3\nc:4\n"):
+            for name in ("f", "g", "d/f"):
+                (repo / name).write_text(turn + name + "\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "a")
+        signed = git("cat-file", "commit", "HEAD").replace(
+            "\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----\n\n", 1)
+        git("reset", "-q", "--hard", git("hash-object", "-t", "commit", "-w", "--stdin", text=signed).strip())
+        (repo / "g").write_text("changed\n")
+        return repo, env
+
+    @staticmethod
+    def files(root):
+        """Every file with its size and time. Git's index is left out: `git status` refreshes that cache."""
+        import os
+        return {p: (os.lstat(p).st_size, os.lstat(p).st_mtime_ns)
+                for d, _, names in os.walk(root) for p in (os.path.join(d, n) for n in names) if not p.endswith("/.git/index")}
+
+    @classmethod
+    def fuzz(cls, count, seed, evaluate, extra=()):
+        """(approved, [commands that changed a file or started a program])"""
+        import shlex
+        import shutil
+        prefixes = [(p, True) for p in ("git", *cls.OTHER)]
+        seen = {tuple(c) for c in cls.commands(count, seed)} | {tuple(c.split()) for c in extra}
+        approved = [c for c in sorted(seen) if evaluate("W=1; " + shlex.join(c), prefixes)]
+        bad, folder = [], None
+        for command in approved:
+            if folder is None:
+                folder = tempfile.mkdtemp()
+                repo, env = cls.make_repo(folder)
+                before = cls.files(folder)
+            # `git diff` starts the repo's own diff program without being asked; the others must not.
+            external = {} if command[:2] == ("git", "diff") else {"GIT_EXTERNAL_DIFF": "standin"}
+            if command[0] not in ("cd",) and shutil.which(command[0], path=env["PATH"]):
+                try:
+                    subprocess.run(command, cwd=repo, env={**env, **external}, capture_output=True,
+                                   stdin=subprocess.DEVNULL, timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if cls.files(folder) != before:
+                bad.append(shlex.join(command))
+                shutil.rmtree(folder)
+                folder = None
+        if folder:
+            shutil.rmtree(folder)
+        return approved, bad
+
+    LITERAL = ("git log -q-output=marker -p", "git show -q-output=x", "git blame -l-output=x f",
+               "git shortlog -n-output=x HEAD", "git log -q-ext-diff -p")
+
+    def test_nothing_approved_writes_or_starts_a_program(self):
+        approved, bad = self.fuzz(1200, 26, load_gate().evaluate, self.LITERAL)
+        self.assertGreater(len(approved), 150)
+        self.assertEqual({c[1] if c[0] == "git" else c[0] for c in approved}, set(self.GIT) | set(self.OTHER))
+        self.assertEqual(bad, [])
+
+    def test_the_fuzz_sees_a_write_and_a_started_program(self):
+        harmful = ("git log -q-output=new -p", "git log -p --ext-diff", "git log --format=%G?", "git log --format=%+G?",
+                   "git log --pretty=named", "sort -o new f", "uniq f new")
+        _, bad = self.fuzz(0, 0, lambda command, prefixes: True, harmful + ("git log -p -1",))
+        self.assertEqual(sorted(set(harmful) - {b.replace("'", "") for b in bad}), [])
+        self.assertNotIn("git log -p -1", bad)
+
+
 def load_gate(path=GATE):
     import importlib.util
     spec = importlib.util.spec_from_file_location("press1_gate_fuzz", path)
@@ -276,6 +484,11 @@ def load_gate(path=GATE):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--fuzz-options"]:
+        gate = load_gate(sys.argv[3] if len(sys.argv) > 3 else GATE)
+        ok, harm = OptionFuzz.fuzz(int(sys.argv[2]), 1, gate.evaluate, OptionFuzz.LITERAL)
+        print(f"{sys.argv[2]} generated, {len(ok)} approved, {len(harm)} wrote a file or started a program", harm[:15])
+        sys.exit(bool(harm))
     if sys.argv[1:2] == ["--fuzz"]:
         gate = load_gate(sys.argv[3] if len(sys.argv) > 3 else GATE)
         ok, ran = HiddenCommandFuzz.fuzz(int(sys.argv[2]), 1, gate.evaluate)
