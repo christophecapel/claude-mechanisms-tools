@@ -13,7 +13,7 @@ Mechanisms describe how the work should be done. Tools enforce it. Each tool her
 
 ## Stability commitment (v1.0.0)
 
-v1.0.0 marked the universal-applicability subset of the toolkit as **feature-complete and stable**. Five themes shipped (Session Hygiene, Plan Discipline, Detection & Audit, Memory Discipline, Atomic Git Workflow). The toolkit now spans **9 distinct tools, 287 tests**.
+v1.0.0 marked the universal-applicability subset of the toolkit as **feature-complete and stable**. Five themes shipped (Session Hygiene, Plan Discipline, Detection & Audit, Memory Discipline, Atomic Git Workflow). The toolkit now spans **9 distinct tools, 308 tests**.
 
 **What stable means here:**
 
@@ -21,6 +21,8 @@ v1.0.0 marked the universal-applicability subset of the toolkit as **feature-com
 - Existing `tools.yaml` entries (id, file, mechanism_ids) WILL NOT break in v1.x
 - The cross-link contract with [`claude-mechanisms`](https://github.com/christophecapel/claude-mechanisms) (mechanism_id ↔ implementations path bidirectional) is permanent
 - Hook output format (deny/allow/warn/info JSON shapes) WILL NOT break in v1.x
+
+**The one exception is security.** When a tool approves, or calls safe, something it should not, the fix ships in v1.x even if the tool then approves less than before. The changelog says so at the top of the release, and names, paths and output formats still stay the same. v1.2.0 is the first such release.
 
 **What's still allowed:**
 
@@ -41,9 +43,9 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for how to propose new tools or extensi
 
 ## v1.2: Hooks that read the command (current)
 
-**Security release. Upgrade if you use `press1-prevent-gate`:** in v1.1.0 quoting could hide a second command from its check, and that command then ran without a prompt.
+**Security release. Upgrade if you use `press1-prevent-gate` or `/press1-check`.** In v1.1.0 the first could approve a command or an option it had not checked, which then ran without a prompt. The second called rules such as `Bash(bash:*)` and `Bash(python3:*)` safe to add; if you added any on its advice, remove them.
 
-- **More prompts, on purpose.** `press1-prevent-gate` now approves reads only. Writes such as `git commit` or `gh pr create` go to Claude Code's normal prompt, even when your allowlist covers them.
+- **More prompts, on purpose.** `press1-prevent-gate` now approves reads only. Writes such as `git commit` or `gh pr create` go to Claude Code's normal prompt, even when your allowlist covers them. One limit: a repo's own git settings can start a program on a plain `git diff`, `git log -p` or `git status`. That comes with your allow rule for git, not with this hook.
 - **Fewer misses and false alarms.** `git-workflow-gate` and `plan-review-gate` used to match text. They now read the command the way the shell does, through a shared [`lib/shell_commands.py`](lib/shell_commands.py): `git -C <dir> commit`, `bash -c` and chains are checked, and a commit message that only mentions git is left alone.
 - **No names, paths, hook commands or output formats changed.** The approver covers less than it did, which is the point of the fix.
 
@@ -156,7 +158,7 @@ Three solo repos for three tools is the N+1 anti-pattern (Mechanism [#21](https:
 | v0.6 | Stale-branches digest | `git-workflow-gate` Gate 6 — SessionStart info-nag (CC-179) |
 | v1.0.0 | Stability release | Public-repo polish + stability commitment (CC-180) |
 | v1.1.0 | Permission friction | `press1-prevent-gate` |
-| **v1.2.0** (current) | **Hooks that read the command** | Security fix for `press1-prevent-gate` (reads only); shared command reader for `git-workflow-gate` and `plan-review-gate` |
+| **v1.2.0** (current) | **Hooks that read the command** | Security fixes for `press1-prevent-gate` (reads only) and `/press1-check` (only known reads are safe to add); shared command reader for `git-workflow-gate` and `plan-review-gate` |
 | v1.x | TBD — only if real failure modes surface | Backlog: `BLOCKED_REMOTES` env-var, `OWNER_PATTERN` env-var |
 
 Cadence: one post per release. No batching.

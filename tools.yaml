@@ -54,7 +54,7 @@ tools:
     hook_matcher: "Bash"
     introduced: v1.1.0
     mechanism_ids: [17, 21]
-    description: "The prevention companion to /press1-check (audit -> prevent). PreToolUse hook on Bash. Emits permissionDecision:allow only for a line it can read in full, where every command is a known read with known options and already matches a Bash(...) rule in the user's settings allowlist. Closes the gap where Claude Code's prefix matcher prompts on a read it would otherwise allow but for a leading assignment (WT=...; git -C \"$WT\" status) or a chain. Reads only since v1.2.0: writes, redirections, command substitution and anything it can't read get no answer, so the normal prompt. No new trust: re-applies only existing allow rules, and deny>ask>defer>allow precedence means a deny rule or deny-class gate still wins."
+    description: "The prevention companion to /press1-check (audit -> prevent). PreToolUse hook on Bash. Emits permissionDecision:allow only for a line it can read in full, where every command is a known read with options listed by exact name and already matches a Bash(...) rule in the user's settings allowlist. Closes the gap where Claude Code's prefix matcher prompts on a read it would otherwise allow but for a leading assignment (WT=...; git -C \"$WT\" status) or a chain. Reads only since v1.2.0: writes, redirections, command substitution and anything it can't read get no answer, so the normal prompt. No new trust: re-applies only existing allow rules, and deny>ask>defer>allow precedence means a deny rule or deny-class gate still wins."
 
   - id: plan-review-gate
     name: "plan-review-gate — Phase 1 ExitPlanMode + Phase 2 PR diff audit"

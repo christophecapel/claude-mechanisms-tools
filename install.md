@@ -45,11 +45,12 @@ A hook looks for its `lib/` files in the `lib/` folder beside its own folder (`~
 
 ## Upgrading to v1.2
 
-v1.2.0 fixes a security problem in `press1-prevent-gate`. See the [changelog](CHANGELOG.md).
+v1.2.0 fixes security problems in `press1-prevent-gate` and `/press1-check`. See the [changelog](CHANGELOG.md).
 
 - **Cloned the repo:** `git -C ~/.claude/plugins/claude-mechanisms-tools pull`. The hook paths are the same, so there is no installer to run again.
 - **Copied single files:** copy the hook again, and add `lib/shell_commands.py` for `git-workflow-gate.py` and `plan-review-gate.py`.
 - **What you will notice:** `press1-prevent-gate` approves reads only, so `git commit`, `git push` and other writes go to the normal prompt.
+- **Look at your allow rules once:** if you added rules because `/press1-check` called them safe, remove the ones in `~/.claude/settings.json` that name a shell, an interpreter or a program that runs others (`bash`, `python3`, `xargs`, `env`, `find` and similar).
 
 ## Hooks setup
 
