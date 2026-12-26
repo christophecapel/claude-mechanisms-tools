@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 **Upgrade if you use `press1-prevent-gate` or `/press1-check`.** Before this version the first could be made to approve a command it had not checked, and the second called rules safe that let any program run.
 
-9 distinct tools, 310 tests.
+9 distinct tools, 313 tests.
 
 ### Security
 
@@ -20,14 +20,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`/press1-check` calls a command LOW only when it is on a short list of known reads.** A command it doesn't know is MEDIUM, and one that can run other programs is HIGH. `jq` is MEDIUM: `jq -n env` prints the environment, tokens included. Each suggestion now ends with the reason in a few words. The flags, the layout and the pending file are the same; expect far fewer LOW suggestions.
 - **You will see more prompts from `press1-prevent-gate`. This is on purpose.** It now approves reads only (`git status`, `git log`, `ls`, `grep`, `gh pr view` and similar). `git add`, `git commit`, `git push`, `gh pr create` and every other write go to Claude Code's normal prompt, even when your allowlist covers them. Why: an approver that skips the prompt has to be right every time, and a mistake about a read costs far less than a mistake about a write.
   - It approves a line only when it can read all of it, every command in it is a known read, every option is on that command's list by exact name, and each one matches a rule you already have. Anything else gets no answer from the hook, so the normal prompt appears.
-  - Every `%` in a commit format must be directly followed by a listed placeholder (one that checks signatures starts gpg; `%%` is refused, `%x25` prints a percent sign). `gh` takes a repo only as owner/name or a github.com link. A jq filter that prints the environment gets the prompt.
+  - Every `%` in a commit format must be directly followed by a listed placeholder (one that checks signatures starts gpg; `%%` is refused, `%x25` prints a percent sign). `gh` takes a repo only as owner/name or a https://github.com/ link, and any word that reads as another host's address gets the prompt. So does an option value that starts with a dash. A jq filter that prints the environment gets the prompt.
   - One limit: a repo's own git settings can start a program on a plain `git diff`, `git log -p` or `git status`. That comes with your allow rule for git, not with this hook.
   - Git in another folder (`cd <dir> && git status`, `GIT_DIR=...`) also needs a rule that allows git in any folder: `Bash(git -C:*)` or `Bash(git:*)`.
 - **`git-workflow-gate` sees the commands it used to miss.** `git -C <dir> commit`, `/usr/bin/git push`, `bash -c '...'`, variables in front, chains and new lines are checked, each in the folder the command acts on. Every command in a chain is checked, not only the first commit or push. The seven gates are the same.
   - When the folder comes from something the gate can't read (`for r in a b; do git -C "$r" push; done`), it warns that the call wasn't checked and lets it run.
   - The message format is now also checked for `git commit -am "..."`, `--message=` and `-F -` with a heredoc. `git commit -am wip`, `git commit -mwip` and `git commit -m wip --no-verify` used to pass and are now denied.
-  - `cd <dir> && git ...` is still denied. Other ways to move first used to pass unseen and now get a warning: `pushd <dir>; git status`, `cd <dir>` on a line of its own before git, `cd $(...) && git ...`, `cd <dir> || exit 1; git ...`, a quoted folder with a space, and a variable in front of git. A commit or push after one of them is checked in the folder it acts on, so a commit on main is denied.
-  - Text piped into a shell is read too: `echo '...' | bash` and `cat <<E | bash`.
+  - `cd <dir> && git ...` is still denied. Other ways to move first used to pass unseen and now get a warning: `pushd <dir>; git status`, `cd <dir>` on a line of its own before git, `cd $(...) && git ...`, `cd <dir> || exit 1; git ...`, a quoted folder with a space, and a variable in front of git. A commit or push after one of them is checked in the folder it acts on, so a commit on main is denied. The exception is a folder that comes from a substitution, as in `cd $(echo <dir>) && git commit`: the gate can't work it out, so even a commit on main only gets a warning.
+  - Text piped into a shell is read too: `echo '...' | bash`, `cat <<E | bash` and `cat <<E | tee f | bash`. Known limit: text that another program changes on the way (`sed`, `base64`) isn't.
   - A command longer than 100,000 characters or nested more than 50 levels deep isn't checked; the gate says so.
 - **`git-workflow-gate` leaves text alone.** Commit messages, heredocs, quoted text and grep patterns that only mention git no longer set it off.
 - **`plan-review-gate`** finds `gh pr create` the same way in pre-PR mode, and compares the plan with the diff of the folder the command runs in.
@@ -36,7 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **`lib/shell_commands.py`**: the shared reader both gates use. Stdlib only.
 - **`tests/test_audit_permissions.py`**: `/press1-check` had no tests in this repo.
-- **`tests/test_shell_commands.py`**, and a fuzz test for `press1-prevent-gate` that runs what the hook approves: in bash and zsh, failing if a hidden command runs, and in a real git repo with mixed-up options, failing if a file changes or another program starts. `gh` options are listed by hand and not run. CI now runs both suites; the `press1-prevent-gate` suite was missing from CI before.
+- **`tests/test_shell_commands.py`**, and a fuzz test for `press1-prevent-gate` that runs what the hook approves: in bash and zsh, failing if a hidden command runs, and in a real git repo with mixed-up options, failing if a file changes or another program starts. `gh` runs behind a stand-in proxy with a made-up token, failing if it asks for a host other than GitHub's, and its option lists are compared with its help text. CI now runs both suites; the `press1-prevent-gate` suite was missing from CI before.
 
 ### Fixed
 

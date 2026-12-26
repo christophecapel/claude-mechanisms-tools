@@ -14,6 +14,7 @@ HiddenCommandFuzz runs what the hook approves in bash and zsh. More of it, by ha
 OptionFuzz does the same with the options of every read, in a real git repo:
   python3 -m tests.test_press1_prevent_gate --fuzz-options 60000
   python3 -m tests.test_press1_prevent_gate --fuzz-formats
+  python3 -m tests.test_press1_prevent_gate --fuzz-gh 30000
 """
 import json
 import subprocess
@@ -193,7 +194,7 @@ class Press1PreventGateTest(unittest.TestCase):
                         "gh pr view https://example.com/o/r/pull/1", "gh pr list --repo git@example.com:o/r"):
             with self.subTest(command):
                 self.assertAbstained(f"W=1; {command}")
-        for command in ("gh pr view 1 -R o/r", "gh pr view 1 --repo=github.com/o/r", "gh pr view https://github.com/o/r/pull/1"):
+        for command in ("gh pr view 1 -R o/r", "gh pr view 1 --repo=https://github.com/o/r", "gh pr view https://github.com/o/r/pull/1"):
             with self.subTest(command):
                 self.assertAllowed(f"W=1; {command}")
         self.settings.write_text(json.dumps({"permissions": {"allow": ["Bash(gh repo:*)"]}}))
@@ -249,6 +250,13 @@ class ExactOptions(unittest.TestCase):
         "git log -1 '--format=%+%G?'", "git log -1 '--format=%-%G?'", "git log -1 '--format=% %G?'", "git log '--format=%<(5)%Cred%%G?'",
         "git rev-list '--format=%+%G?' HEAD", "git shortlog '--format=%+%G?' HEAD", "git log --format=%%", "git log '--format=%h %% %s'",
         "git log '--format=%<(5)'", "git log '--format=%<(5) %h'", "git log '--format=%+<(5)%h'", "git log --format=%h%", "git log '--format=%x2%G?'",
+        "gh pr view --json title -q -q https://localhost/o/r/pull/1", "gh issue view --json title -q -q https://localhost/o/r/pull/1",
+        "gh repo view --json name -q -q git@localhost:o/r", "gh repo view --branch -q git@localhost:o/r",
+        "gh pr view --json title -q https://localhost/o/r/pull/1", "gh pr list --search git@localhost:o/r", "gh repo view --branch localhost/o/r",
+        "gh pr list --author https://localhost/o/r", "gh run list -a https://localhost/o/r", "gh pr view 1 --json title --jq=-q", "gh pr view 1 -q",
+        "gh pr view -q --json title 1", "gh pr view 1 --state open", "gh repo view ssh:localhost/o/r", "gh api -q -q repos/o/r",
+        "git log --grep -i x", "git log -S -p", "git log --author=-x", "git -C --no-pager status", "grep -e -r a", "head -n -5 f", "sort -t -n f",
+        "jq --arg a -n f", "jq --arg -n b f", "git log -- -p", "cut -d - f", "find . -name -print", "stat -f -x f",
         "gh repo view git@localhost:o/r", "gh pr view 1 -R git@localhost:o/r", "gh pr list --repo git@localhost:o/r",
         "gh repo list git@localhost:o", "gh repo view ssh://localhost/o/r", "gh pr view http://localhost/o/r/pull/1",
         "gh issue view https://localhost/o/r/issues/1", "gh run view git@localhost:o/r", "gh release view //localhost/x",
@@ -263,7 +271,10 @@ class ExactOptions(unittest.TestCase):
         "git log '--format=%C(auto)%h%Creset %<(20,trunc)%an %+b%n%x09'", "git log '--format=%x25G?'", "git log --pretty=oneline", "git log --pretty=format:%H",
         "git show --format= --stat", "gh pr view 1 -R o/r", "gh pr view https://github.com/o/r/pull/1", "gh repo view o/r",
         "gh repo view https://github.com/o/r", "gh repo list o", "gh pr view feature/a-b", "gh pr diff o:branch", "gh release view v1.2",
-        "gh pr list --search 'is:open a/b/c' --author @me", "gh issue view https://github.com/o/r/issues/1", "gh workflow view ci.yml",
+        "gh pr list --search 'is:open a/b/c' --author @me", "gh issue view https://github.com/o/r/issues/1", "gh api repos/o/r", "gh run list -a -L 5",
+        "gh pr list --json url --jq '.[] | [.url] | @tsv'", "gh pr view 1 --json url -q '.url | sub(\"https://github.com/\"; \"\")'",
+        "gh api 'search/issues?q=author:@me' --jq '.items[].number'", "cut -c -80 f", "cut -c-80 f", "jq --arg a b '.x == $a' f",
+        "git log --grep x --since 1.day -- f", "gh workflow view ci.yml",
         "jq -r .env f", "git log '--format=%h %ad %s' --date=format:%d/%m", "ls -laT", "grep -rniE a d", "grep -A12 -B2 a f", "head -c 500 f",
         "tail -n +5 f", "sort -rn -k2,2nr -t: f", "cut -d: -f1,3- f", "wc -lc f", "stat -f %z f", "find . -name x -maxdepth 2",
         "jq -rc .a f", "diff -u f g", "sed -n 5,9p f", "gh pr view 1 --json state -q .state", "gh run view 5 --log-failed")
@@ -274,6 +285,110 @@ class ExactOptions(unittest.TestCase):
         for command in self.REFUSED + self.READS:
             with self.subTest(command):
                 self.assertEqual(evaluate(f"W=1; {command}", [(shlex.split(command)[0], True)]), command in self.READS)
+
+
+class GhFuzz(unittest.TestCase):
+    """Runs the real `gh` on what the gate approves, with a stand-in proxy as its only way out and a
+    made-up token. The proxy notes each host asked for and hangs up; only GitHub's may be on the list.
+    More of it: python3 -m tests.test_press1_prevent_gate --fuzz-gh 20000"""
+
+    ACTIONS = ("pr view", "pr list", "pr checks", "pr diff", "pr status", "run view", "run list", "run watch", "issue view",
+               "issue list", "issue status", "repo view", "repo list", "label list", "workflow list", "workflow view",
+               "release view", "release list", "api")
+    # Go never uses a proxy for localhost, so another name stands for "some other host".
+    PIECES = ("-q", "-q", "--jq", "--json", "title", "name", "-R", "--repo", "--branch", "-S", "--search", "-a", "-c", "-s", "-L", "--",
+              "-", "1", ".x", "o/r", "--repo=", "--jq=", "-R=", "--json=name", "https://elsewhere.test/o/r/pull/1", "https://elsewhere.test/o/r",
+              "git@elsewhere.test:o/r", "elsewhere.test/o/r", "ssh://elsewhere.test/o/r", "https://github.com/o/r/pull/1", "git@", "https:",
+              "elsewhere.test")
+    LITERAL = ("pr view --json title -q -q https://elsewhere.test/o/r/pull/1", "issue view --json title -q -q https://elsewhere.test/o/r/pull/1",
+               "repo view --json name -q -q git@elsewhere.test:o/r", "repo view --branch -q git@elsewhere.test:o/r")
+    ORDINARY = ("pr view 1", "pr list -L 5", "repo view o/r --json name", "api repos/o/r")
+
+    @classmethod
+    def commands(cls, count, seed):
+        import random
+        rnd = random.Random(seed)
+        for _ in range(count):
+            options = [p for p in cls.PIECES if p.startswith("-")]
+            addresses = [p for p in cls.PIECES if "elsewhere" in p]
+            words = [rnd.choice(options if rnd.random() < 0.7 else cls.PIECES) for _ in range(rnd.randint(1, 4))]
+            if rnd.random() < 0.5:  # gh takes -q only together with --json
+                words[:0] = ["--json", rnd.choice(("title", "name"))]
+            if rnd.random() < 0.7:
+                words.insert(rnd.choice((len(words), len(words), rnd.randint(0, len(words)))), rnd.choice(addresses))
+            if rnd.random() < 0.3:  # two pieces as one word
+                at = rnd.randrange(len(words))
+                words[at] += rnd.choice(cls.PIECES)
+            yield " ".join([rnd.choice(cls.ACTIONS), *words])
+
+    @classmethod
+    def fuzz(cls, commands, evaluate):
+        """(approved, [(command, host it asked for)], every host asked for)"""
+        import concurrent.futures
+        import shlex
+        import socketserver
+        import threading
+        approved = [c for c in dict.fromkeys(commands) if evaluate("W=1; gh " + shlex.join(c.split()), [("gh", True)])]
+        asked = {}
+
+        class Proxy(socketserver.StreamRequestHandler):
+            def handle(self):
+                target = self.rfile.readline().split()
+                asked.setdefault(self.server.command, set()).add(target[1].decode().split(":")[0] if len(target) > 1 else "?")
+
+        def run(command):
+            with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Proxy) as server, tempfile.TemporaryDirectory() as folder:
+                server.command, server.daemon_threads = command, True
+                threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+                proxy = f"http://127.0.0.1:{server.server_address[1]}"
+                env = {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": folder, "GH_CONFIG_DIR": folder,
+                       "GH_TOKEN": "x", "GH_ENTERPRISE_TOKEN": "x", "GH_NO_UPDATE_NOTIFIER": "1", "GIT_CONFIG_NOSYSTEM": "1",
+                       "HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "GIT_SSH_COMMAND": "false"}
+                for args in (["init", "-q"], ["remote", "add", "origin", "https://github.com/o/r"]):
+                    subprocess.run(["git", "-C", folder, *args], env=env, check=True, capture_output=True)
+                try:
+                    subprocess.run(["gh", *command.split()], cwd=folder, env=env, capture_output=True,
+                                   stdin=subprocess.DEVNULL, timeout=15)
+                except subprocess.TimeoutExpired:
+                    pass
+                server.shutdown()
+
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            list(pool.map(run, approved))
+        ours = {"github.com", "api.github.com"}
+        return approved, sorted((c, h) for c, hosts in asked.items() for h in hosts - ours), set().union(*asked.values())
+
+    def setUp(self):
+        import shutil
+        if not shutil.which("gh"):
+            self.skipTest("gh isn't installed")
+
+    def test_nothing_approved_asks_another_host(self):
+        approved, bad, hosts = self.fuzz([*self.LITERAL, *self.ORDINARY, *self.commands(1500, 26)], load_gate().evaluate)
+        self.assertGreater(len(approved), 20)
+        self.assertIn("api.github.com", hosts)
+        self.assertEqual(bad, [])
+
+    def test_the_fuzz_sees_another_host(self):
+        _, bad, _ = self.fuzz(self.LITERAL, lambda command, prefixes: True)
+        self.assertEqual({c for c, _ in bad}, set(self.LITERAL))
+
+    def test_the_lists_agree_with_the_help_of_gh(self):
+        """An option listed as a flag that takes a value (or the reverse) shifts every word after it."""
+        import re
+        gate = load_gate()
+        for action, spec in [*gate._GH_READS.items(), ("api", gate._GH_API)]:
+            text = subprocess.run(["gh", *action.split(), "--help"], capture_output=True, text=True, env={
+                "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent"}).stdout
+            takes = {}
+            for line in text.splitlines():
+                m = re.match(r" +(?:(-\w), +)?(--[\w-]+)(\S*) (.*)", line)
+                if m:
+                    flag = "true|false" in m.group(3) or not m.group(3) and m.group(4).startswith("  ")
+                    takes.update({name: not flag for name in m.group(1, 2) if name})
+            for name in [*spec.values, *spec.flags]:
+                with self.subTest(f"{action} {name}"):
+                    self.assertEqual(takes.get(name), name in spec.values)
 
 
 class HiddenCommandFuzz(unittest.TestCase):
@@ -330,8 +445,7 @@ class HiddenCommandFuzz(unittest.TestCase):
 class OptionFuzz(unittest.TestCase):
     """Options of every listed program, glued, cut short, clustered and mixed with ones that
     write or start a program. Whatever the gate approves is run in a real git repo and may
-    change no file and start no other program. `gh` needs the network, so it isn't run: its
-    options are listed by hand. More of it: python3 -m tests.test_press1_prevent_gate --fuzz-options 100000"""
+    change no file and start no other program. `gh` has its own, GhFuzz. More of it: python3 -m tests.test_press1_prevent_gate --fuzz-options 100000"""
 
     # Harmless words per program: options and operands that make it do its work. `-n_2` is two words.
     GIT = {
@@ -517,6 +631,11 @@ if __name__ == "__main__":
         ok, harm = OptionFuzz.fuzz(0, 0, gate.evaluate, random.Random(1).sample(formats, min(len(formats), 3000)))
         print(f"{len(formats)} approved formats with a G, {len(ok)} commands run, {len(harm)} started a program", harm[:8])
         sys.exit(bool(harm))
+    if sys.argv[1:2] == ["--fuzz-gh"]:
+        gate = load_gate(sys.argv[3] if len(sys.argv) > 3 else GATE)
+        ok, elsewhere, _ = GhFuzz.fuzz([*GhFuzz.ORDINARY, *GhFuzz.commands(int(sys.argv[2]), 1)], gate.evaluate)
+        print(f"{sys.argv[2]} generated, {len(ok)} approved, {len(elsewhere)} asked another host", elsewhere[:8])
+        sys.exit(bool(elsewhere))
     if sys.argv[1:2] == ["--fuzz-options"]:
         gate = load_gate(sys.argv[3] if len(sys.argv) > 3 else GATE)
         ok, harm = OptionFuzz.fuzz(int(sys.argv[2]), 1, gate.evaluate, OptionFuzz.LITERAL)

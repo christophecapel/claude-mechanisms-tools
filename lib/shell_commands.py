@@ -329,7 +329,7 @@ def _commands(command: str, cwd: str | Path | None, outer: dict):
     start = {k: _as_text(v) for k, v in os.environ.items() if not k.startswith("GIT_")}
     # One state per scope: [variables, exported ones, folder, folders pushd left behind].
     scopes: dict[tuple, list] = {(): [[{**start, **outer}, dict(outer), Path(cwd) if cwd else None, ()]]}
-    printed = None  # what the last command prints, when it is an echo or a heredoc given to cat
+    printed = None  # what the last command prints, when it is an echo, or a cat or tee passing on what it got
     for stage in _Scanner(command).stages:
         for depth in range(1, len(stage.scope) + 1):  # a substitution starts as a copy
             key = stage.scope[:depth]
@@ -346,17 +346,19 @@ def _commands(command: str, cwd: str | Path | None, outer: dict):
         tokens = [re.sub(re.escape(_SUB), lambda _m: _filled(next(subs, "$(...)"), workdir), t)
                   for t in _tokens(stage.words)]
         local, at = _leading_words(tokens, env)
+        received = printed if stage.piped and stage.stdin is None else stage.stdin
         words = [_plain(_subst(t, {**env, **local})) for t in tokens[at:]]
         if not words:
             env.update(local)
             exported.update({k: v for k, v in local.items() if k in exported})
         elif not _changes_state(tokens[at:], words, state):
             given = {k: _plain(v) for k, v in {**exported, **local}.items()}
-            yield _Command(words, given, workdir, printed if stage.piped and stage.stdin is None else stage.stdin)
+            yield _Command(words, given, workdir, received)
         echo = words[:1] in (["echo"], ["printf"])
         printed = " ".join(w for w in words[1:] if not re.fullmatch(r"-[neE]+", w)) if echo else None
-        if words[:1] == ["cat"] and stage.stdin is not None and len(_without_redirects(words)) == 1:
-            printed = stage.stdin  # cat <<E | bash
+        if words[:1] == ["tee"] or words[:1] == ["cat"] and all(
+                w.startswith("-") for w in _without_redirects(words)[1:]):
+            printed = received  # they pass on what they get: cat <<E | tee f | bash
         for _ in range(min(stage.closes, len(stack) - 1)):
             stack.pop()
 

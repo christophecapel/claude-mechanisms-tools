@@ -54,6 +54,10 @@ class GitCalls(unittest.TestCase):
     def test_text_piped_into_a_shell(self):
         self.assertEqual(git_calls("echo 'git push -f' | bash", "/")[0].text, "git push -f")
         self.assertEqual(git_calls("cat <<E | bash\ngit push -f\nE", "/")[0].text, "git push -f")
+        for pipe in ("cat - <<E | sh", "cat <<E | tee f | bash", "cat -u <<E | cat | bash", "tee f <<E | sh"):
+            with self.subTest(pipe):
+                self.assertEqual(git_calls(pipe + "\ngit push -f\nE", "/")[0].text, "git push -f")
+        self.assertEqual(git_calls("cat f <<E | sh\ngit push -f\nE", "/"), [])
         self.assertEqual(git_calls("cat <<E | grep x\ngit push -f\nE", "/"), [])
         self.assertEqual(git_calls("cat <<E > f\ngit push -f\nE", "/"), [])
         self.assertEqual(git_calls("echo -e 'git push' | sudo sh -s", "/")[0].text, "git push")

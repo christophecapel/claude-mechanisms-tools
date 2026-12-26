@@ -679,11 +679,14 @@ class TestRealForms(unittest.TestCase):
                 self.assertIsNone(decision(out))
                 self.assertIn("Do not chain", context(out))
         self.assertDenied("cd /x && git status", self.feat, "Do not chain")
+        # a folder from a substitution can't be worked out, so this commit only gets a warning
+        self.assertIsNone(decision(self.ask(f'cd $(echo {self.main}) && git commit -m "feat: x"', self.feat)))
         # the rest of the call is still checked
         self.assertDenied(f'cd {self.main}\ngit commit -m "feat: x"', self.feat, "Cannot commit to main")
 
     def test_piped_into_a_shell_or_spelled_with_a_backslash(self):
-        for command in ("echo 'git commit -m x' | bash", "cat <<E | bash\ngit commit -m x\nE", "cat <<'E' | sh\ngit commit -m x\nE",
+        for command in ("echo 'git commit -m x' | bash", "cat <<E | bash\ngit commit -m x\nE",
+                        "cat - <<E | sh\ngit commit -m x\nE", "cat <<E | tee f | bash\ngit commit -m x\nE", "cat <<'E' | sh\ngit commit -m x\nE",
                         'g\\it commit -m "feat: x"', "g''it commit -m 'feat: x'"):
             with self.subTest(command):
                 self.assertDenied(command, self.main, "Cannot commit to main")
